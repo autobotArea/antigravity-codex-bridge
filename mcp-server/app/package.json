@@ -1,0 +1,13 @@
+{
+  "name": "codex-bridge-monitor",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"build": "node build.mjs"},
+  "engines": {"node": ">=24"},
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "1.7.5",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {"esbuild": "0.28.2"}
+}

@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+mcp-server/app/node_modules/
+jobs/
+*.bak
+.env
+.env.*

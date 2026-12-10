@@ -1,0 +1,226 @@
+# codex-bridge v1.1.0
+
+在 Antigravity 中分析需求、编写任务规格并验收，在本机用 Codex 执行。codex-bridge 通过标准输入输出提供 MCP 服务，使用 Python 标准库，安装和运行均无需 `pip`。派单后立即返回 `job_id`，Codex CLI 在后台执行，Antigravity 可继续对话、查询任务状态或打开侧边栏监控。
+
+Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对同一 `session_id` 的并发派单。该保护覆盖 Bridge 能看到的任务。使用 Codex Desktop 或命令行操作同一会话或目录时，也要安排好写入顺序。Git 项目可在派单时设置 `worktree=true`，让支持该参数的 Codex CLI 在独立工作树执行。
+
+## 安装条件
+
+- macOS 或 Linux，Bash，`PATH` 中有 Python 3.9 或更高版本。
+- 已安装并登录可用的 `codex` CLI。可用 `codex --version` 检查程序，用 `codex login status` 检查登录状态。按需确认 `codex exec --help` 提供所用的功能，如 `--worktree`。
+- 安装 Antigravity。使用侧边栏「Codex 监控」需要 Antigravity 支持 MCP Apps。
+- 使用 Git worktree、Git 差异或运行监控测试时需要 `git`。
+- 使用预构建监控页面只需前述运行环境。启用写门禁需让 Antigravity 的 Hook 运行环境能找到 `node`。修改并重建监控前端需 Node.js 24 或更高版本及 npm。
+
+## 一键安装
+
+解压后进入发行包根目录，选择所需组件。
+
+```bash
+# 必选组件：MCP Server 和 Antigravity Skill
+./install.sh
+
+# 附加默认路由规则
+./install.sh --with-default-rule
+
+# 附加两个可选增强。也可只传 --with-write-gate
+./install.sh --with-default-rule --with-write-gate
+
+./install.sh --help
+```
+
+安装器依次在 `PATH`、`~/.local/bin/codex` 和 macOS 的 ChatGPT 应用内置 CLI 路径中查找 Codex。若均未找到，安装仍可继续，`env.CODEX_BIN` 暂填 `~/.local/bin/codex` 的绝对路径。装好并登录 CLI 后，核对该字段指向实际可执行文件。脚本会备份已有配置，再更新自己的配置节点。升级会保留 `jobs/` 和其他 MCP 服务或 Hook 配置。
+
+| 组件 | 安装位置 | 用途 |
+| --- | --- | --- |
+| MCP Server | `~/.local/share/codex-bridge-mcp/` | 提供工具、后台执行及预构建监控页面 |
+| MCP 配置节点 | `~/.gemini/config/mcp_config.json` 中的 `mcpServers.codex-bridge` | 让 Antigravity 启动 Bridge |
+| Skill | `~/.gemini/config/skills/codex-bridge/SKILL.md` | 描述触发词、任务规格、派单和验收流程 |
+| 默认路由规则（可选） | `~/.gemini/config/rules/codex-bridge-default.md` | 默认由 AGY（Antigravity）规划和验收，由 Codex 执行工作区改动与构建测试 |
+| 写门禁（可选） | `~/.gemini/config/hooks.json` 中的 `codex-bridge-write-gate` | 在命中的 `PreToolUse` 写入工具调用前检查是否放行 |
+
+需要由 AGY 执行时，在当前请求中明确说「单独指定 AGY 执行」或「不用走 Codex」。规则也允许纯只读工作和对话 Artifact，Hook 对匹配的 Artifact 路径和明确豁免口令放行。两项增强分别生效，可按需安装。
+
+安装或修改配置后，在 Antigravity 中重载 MCP，或重启应用。先调用 `codex_list_jobs`，再用 `codex_open_monitor` 打开监控。首次安装后看到空队列属于正常状态。
+
+## 手动安装
+
+1. 在发行包根目录运行以下命令，将必选文件安装到本机。
+
+   ```bash
+   bridge_dir="$HOME/.local/share/codex-bridge-mcp"
+   agy_config="$HOME/.gemini/config"
+
+   mkdir -p "$bridge_dir/app/src" "$agy_config/skills/codex-bridge"
+   install -m 644 mcp-server/server.py mcp-server/monitor.html \
+     mcp-server/test_server.py mcp-server/test_mcp_app.py "$bridge_dir/"
+   install -m 644 mcp-server/app/package.json mcp-server/app/package-lock.json \
+     mcp-server/app/build.mjs "$bridge_dir/app/"
+   install -m 644 mcp-server/app/src/main.ts mcp-server/app/src/styles.css \
+     mcp-server/app/src/template.html "$bridge_dir/app/src/"
+   install -m 644 skill/codex-bridge/SKILL.md "$agy_config/skills/codex-bridge/SKILL.md"
+   ```
+
+2. 打开 `config/mcp_config.example.json`，将 `<HOME>` 替换成自己的绝对主目录。用 `command -v python3` 和 `command -v codex` 查询实际路径，分别填入 `command` 和 `env.CODEX_BIN`。按需在 `env.PATH` 中加入 Git 与其他命令所在的目录。若 Codex 未在 `PATH` 中，检查 `~/.local/bin/codex`，macOS 上也可检查 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`。
+3. 若 `mcp_config.json` 存在，先备份，再把模板中的 `mcpServers.codex-bridge` 合并到原文件的 `mcpServers` 对象。保留该对象的其他键和原文件的其他顶层键。若文件首次创建，可直接保存调整后的完整模板。
+
+   ```bash
+   stamp="$(date +%Y%m%d-%H%M%S)"
+   config_file="$agy_config/mcp_config.json"
+   if [ -f "$config_file" ]; then cp -p "$config_file" "$config_file.$stamp.bak"; fi
+   # 编辑并保存后，检查 JSON 语法
+   python3 -m json.tool "$config_file" >/dev/null
+   ```
+
+4. 按需安装默认路由规则。目标文件存在时先建立带时间戳的备份。
+
+   ```bash
+   rule_file="$agy_config/rules/codex-bridge-default.md"
+   mkdir -p "$agy_config/rules"
+   if [ -f "$rule_file" ]; then cp -p "$rule_file" "$rule_file.$stamp.bak"; fi
+   install -m 644 rules/codex-bridge-default.md "$rule_file"
+   ```
+
+5. 按需安装写门禁。先运行 `command -v node`，确认 Antigravity 启动时也能找到 Node.js。`hooks.json` 已存在时先备份，再将 `config/hooks.example.json` 中的顶层 `codex-bridge-write-gate` 键合并到原文件。新建时可直接使用完整示例。保存后用 `python3 -m json.tool` 检查。
+
+   ```bash
+   hooks_file="$agy_config/hooks.json"
+   if [ -f "$hooks_file" ]; then cp -p "$hooks_file" "$hooks_file.$stamp.bak"; fi
+   # 合并并保存后执行
+   python3 -m json.tool "$hooks_file" >/dev/null
+   ```
+
+6. 重载 Antigravity MCP 或重启应用，再调用 `codex_list_jobs` 和 `codex_open_monitor`。
+
+## 环境变量
+
+在 MCP 配置的 `mcpServers.codex-bridge.env` 下设置环境变量。配置中的路径建议写成绝对路径。
+
+| 变量 | 作用与默认值 |
+| --- | --- |
+| `CODEX_BIN` | Codex 可执行文件或代理包装脚本的路径。省略时服务先从 `PATH` 查找 `codex`，随后使用 `~/.local/bin/codex`。 |
+| `CODEX_HOME` | Codex 本地配置和会话数据目录，默认 `~/.codex`。会话列表优先尝试 `state_5.sqlite`，并按需回退到 `session_index.jsonl`。 |
+| `CODEX_BRIDGE_STATE_DIR` | Bridge 任务状态、提示词、事件与结果目录，默认 `~/.local/share/codex-bridge-mcp/jobs`。 |
+| `CODEX_BRIDGE_APP_HTML` | 监控 HTML 资源路径，默认读取 `server.py` 同目录的 `monitor.html`。自定义资源须为 UTF-8，大小上限为 10 MiB。 |
+
+## 11 个 MCP 工具
+
+参数列中的粗体表示必填。
+
+| 工具 | 用途 | 关键参数 |
+| --- | --- | --- |
+| `codex_list_sessions` | 查询本机 Codex 会话，定位续做或分叉目标 | `query`、`cwd`、`pinned_only`、`include_archived`、`limit` |
+| `codex_submit` | 发起新任务并返回 `job_id` 与 `job_dir` | **`prompt`**、**`cwd`**、`sandbox`、`worktree`、`model`、`profile`、`images`、`add_dirs`、`ephemeral` |
+| `codex_resume` | 继续历史会话。省略 `cwd` 时尝试从会话数据库解析 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model` |
+| `codex_fork` | 从历史会话分叉，沿用已有上下文开展独立任务 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model` |
+| `codex_review` | 异步执行只读代码审查 | **`cwd`**、`base`、`commit`、`uncommitted`（默认 `true`）、`prompt`、`model` |
+| `codex_job_status` | 查询状态、耗时、会话 ID、最近事件和 stderr 尾部 | **`job_id`**、`tail_events` |
+| `codex_job_result` | 读取结果、最终消息、用量、产物路径和 Git 摘要 | **`job_id`**、`include_git_diff`（默认 `true`） |
+| `codex_job_cancel` | 终止运行中的任务进程组并标记取消 | **`job_id`** |
+| `codex_list_jobs` | 按创建时间倒序查看近期任务 | `limit`、`status`（`running`、`completed`、`failed`、`cancelled`） |
+| `codex_open_monitor` | 打开或更新 Antigravity 的「Codex 监控」MCP App | `job_id`、`limit`、`tab`（`timeline`、`prompt`、`result`、`diff`、`logs`） |
+| `codex_monitor_snapshot` | 供 MCP App 读取队列和当前任务详情 | `job_id`、`limit`、`status`、`tail_events`、`include_git_diff` |
+
+`codex_submit`、`codex_resume` 与 `codex_fork` 默认使用 `workspace-write`。纯分析可设 `sandbox="read-only"`。三个工具还支持 `skip_git_repo_check` 和 `allow_concurrent_cwd`，后者应只用于明确了解写入范围且任务彼此独立的情况。`codex_review` 选定审查范围时按 `base`、`commit`、`uncommitted` 的顺序取第一个生效值。只传自定义审查提示且不指定 Git 范围时，设 `uncommitted=false`。
+
+## 双轨工作流
+
+### Track A · 异步派单与监控
+
+适用于日常代码修改、重构、调试、测试和代码审查。
+
+1. 在 Antigravity 说「交给 Codex 做」「让 Codex 跑测试」或「生成 Codex 指令并执行」。让 AGY 先整理目标、允许改动的文件、限制和验收命令。
+2. AGY 使用 `codex_submit` 启动任务。收到 `job_id` 后，查看 `<job_dir>/prompt.md` 并打开 `codex_open_monitor(job_id=...)`。
+3. 通过面板或 `codex_job_status` 跟踪状态。结束后从 `codex_job_result` 获取结果，按任务规格查阅实际改动并独立验收。任务需要中止时，调用 `codex_job_cancel`。
+
+继续已有工作可以说「列出跟这个仓库有关的 Codex 会话，接着上次的任务做」。先由 `codex_list_sessions` 找到对应的 `session_id` 与 `cwd`，再调用 `codex_resume`。当数据库无法解析目录时，显式传入 `cwd`。如果希望沿用会话上下文另做一次实验，可用 `codex_fork`。同一会话续做期间，请在 Desktop 和 CLI 中暂停向它发消息。
+
+隔离改动可以说「交给 Codex 在这个 Git 仓库的独立 worktree 里改解析器，只跑解析器的测试」。向 `codex_submit` 传入实际仓库的 `cwd`、任务 `prompt` 和 `worktree=true`。结果返回后，以 CLI 记录的工作树路径查阅实际改动。监控 Diff 读取的是 Bridge 任务记录中的 `cwd`，验收工作树变更时请核对实际路径。
+
+### Track B · Codex Desktop 监督执行
+
+适用于高风险改动、大型工程任务、关键操作，或需要人工接管的工作。AGY 先准备可审阅的 `task-spec.md`，写明目标、允许改动的文件、约束、验收命令及回退要求，并给出文件绝对路径。用户在 Codex Desktop 打开目标项目，使用该文件作为执行指令，监督运行或在需要时接管。执行完将结果交回 Antigravity，按任务规格做独立验收。
+
+## 「Codex 监控」面板
+
+v1.1.0 随包提供预构建的 MCP App。Antigravity 可通过 `codex_open_monitor` 在侧边栏打开「Codex 监控」，也可通过支持的全局入口打开。指定 `job_id` 定位到某个任务，指定 `tab="logs"` 可直接查看日志。面板可筛选任务状态、切换任务和手动刷新，运行中的任务会定时刷新。
+
+| 视图 | 内容 |
+| --- | --- |
+| Timeline | 最近的 Codex 事件，包括会话启动和执行轨迹 |
+| Prompt | 派单提示词和 `prompt.md` 路径 |
+| Result | 最终消息、任务状态、用量及结果文件路径 |
+| Diff | 任务目录的 Git 状态及差异，过长内容在界面中截断 |
+| Logs | stderr 尾部、事件日志和任务产物路径 |
+
+自定义界面时，修改 `mcp-server/app/src/`，用 Node.js 24 或更高版本在 `mcp-server/app` 下运行 `npm ci` 与 `npm run build`。构建生成上一层的 `monitor.html`。将新文件安装到 Server 同目录，或通过 `CODEX_BRIDGE_APP_HTML` 指向构建产物，再重载 Antigravity。
+
+## 离线自检
+
+在发行包的 `mcp-server/` 或已安装的 `~/.local/share/codex-bridge-mcp/` 目录执行。Server 测试用模拟 CLI 覆盖派单、续做、分叉、并发保护和取消。原版监控测试需要状态目录中至少一条已完成且有提示词、事件与结果的任务。若本机已有这类任务，直接执行下面的命令。使用自定义任务目录时，请先设置 `CODEX_BRIDGE_STATE_DIR`。
+
+```bash
+python3 test_server.py && python3 test_mcp_app.py
+```
+
+空环境可运行以下命令，在临时目录生成模拟任务记录和会话索引，再执行同样的两项测试。临时目录会在结束时清理。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from test_server import MOCK_CODEX_SCRIPT, McpClient, wait_for_terminal
+
+with tempfile.TemporaryDirectory(prefix="codex-bridge-smoke-") as temp:
+    root = Path(temp).resolve()
+    codex_home = root / "codex-home"
+    codex_home.mkdir()
+    session = {"id": "offline-thread", "thread_name": "Offline smoke test"}
+    (codex_home / "session_index.jsonl").write_text(json.dumps(session) + "\n", encoding="utf-8")
+    env = dict(os.environ, CODEX_BRIDGE_STATE_DIR=str(root / "jobs"),
+               CODEX_HOME=str(codex_home))
+    mock = root / "mock-codex"
+    mock.write_text(MOCK_CODEX_SCRIPT, encoding="utf-8")
+    mock.chmod(0o700)
+    client = McpClient(dict(env, CODEX_BIN=str(mock), MOCK_CODEX_LOG_DIR=str(root / "logs")))
+    try:
+        client.request("initialize", {"protocolVersion": "2024-11-05"})
+        client.notify("notifications/initialized")
+        failed, job = client.call_tool("codex_submit", {"cwd": str(root), "prompt": "Offline smoke test"})
+        assert not failed, job
+        assert wait_for_terminal(client, job["job_id"])["status"] == "completed"
+    finally:
+        client.close()
+    subprocess.run(["bash", "-c", "python3 test_server.py && python3 test_mcp_app.py"],
+                   env=env, check=True)
+PY
+```
+
+## 代理、升级与常见问题
+
+- **Antigravity 找不到服务或工具。** 使用 `python3 -m json.tool ~/.gemini/config/mcp_config.json` 检查 JSON，确认 `command`、`args[0]` 均有效，然后重载 MCP 或重启 Antigravity。
+- **派单报 `Failed to launch Codex CLI`。** 检查 `env.CODEX_BIN` 是否为可执行文件的绝对路径，在终端验证该文件的 `--version` 和 `login status`。使用版本管理器安装 CLI 时，切换版本后重新核对路径。
+- **终端能连 Codex，Antigravity 派单时超时。** 图形应用的子进程可能没有继承终端的代理环境。可编写包装脚本，在其中设置本机代理并用 `exec` 转发全部参数，再将 `env.CODEX_BIN` 指向该脚本。以下端口和 CLI 路径是示例，请按本机配置调整并执行 `chmod +x`。
+
+  ```bash
+  #!/usr/bin/env bash
+  export HTTPS_PROXY="http://127.0.0.1:7890"
+  export HTTP_PROXY="$HTTPS_PROXY"
+  exec "$HOME/.local/bin/codex" "$@"
+  ```
+
+- **工具能返回数据，侧边栏没有面板。** 检查 Antigravity 是否支持 MCP Apps，确认 `monitor.html` 存在，以及 `CODEX_BRIDGE_APP_HTML` 指向有效的 UTF-8 HTML。也可用 `codex_job_status` 和 `codex_job_result` 查看进度和结果。
+- **续做找不到会话或提示占用。** 检查 `CODEX_HOME` 与目标 `session_id`，必要时显式给出 `cwd`。如有同一会话或同目录的运行中任务，等待结束或先取消。新建任务需并行改动时，可在支持的 Git 仓库里选择 `worktree=true`。
+- **写门禁没有生效。** 确认 `hooks.json` 包含 `codex-bridge-write-gate`，并检查 `node` 是否在 Antigravity 的 Hook 环境 `PATH` 中。终端通过版本管理器找到的 `node` 路径可能需要另行配置给应用。修改后重启 Antigravity。
+- **升级。** 用新发行包重新执行安装命令。现有 `jobs/` 会保留。安装会重建 `mcpServers.codex-bridge` 节点，如配置过代理包装、独立状态目录或自定义 HTML，请从带时间戳的 `.bak` 中取回对应字段。重载 Antigravity 后再派单。
+
+## 卸载
+
+1. 在 Antigravity 中检查运行中任务，等待结束或调用 `codex_job_cancel`，再停止或退出应用。
+2. 备份 `~/.gemini/config/mcp_config.json`，删除 `mcpServers` 内的 `codex-bridge` 键。若启用写门禁，备份 `hooks.json` 并删除其中的 `codex-bridge-write-gate` 键。
+3. 移除 `~/.gemini/config/skills/codex-bridge/SKILL.md` 和已安装的 `~/.gemini/config/rules/codex-bridge-default.md`。在 `~/.local/share/codex-bridge-mcp/` 中移除 `server.py`、`monitor.html`、`test_server.py`、`test_mcp_app.py` 及 `app/`。需要保留历史时，继续保管 `jobs/` 或自定义任务目录。若要清理历史，请在确认备份后单独处理。
+4. 重启 Antigravity，确认 Bridge 工具已移除。

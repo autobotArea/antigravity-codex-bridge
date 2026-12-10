@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex 监控</title>
+  <style>/* INLINE_CSS */</style>
+</head>
+<body>
+  <div class="monitor">
+    <header class="masthead">
+      <h1>Codex <span>监控</span></h1>
+      <p id="connection" class="connection" role="status">正在连接</p>
+      <div class="actions toolbar">
+        <button id="refresh" type="button" disabled>刷新</button>
+        <button id="auto" type="button" aria-pressed="true" disabled>自动刷新</button>
+        <button id="cancel" type="button" class="danger" hidden>取消任务</button>
+      </div>
+    </header>
+    <div class="layout">
+      <aside class="queue" aria-label="任务队列">
+        <div class="queue-head">
+          <h2>任务队列 <small id="queue-count"></small></h2>
+          <select id="status-filter" aria-label="筛选任务状态" disabled>
+            <option value="all">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="completed">已完成</option>
+            <option value="failed">失败</option>
+            <option value="cancelled">已取消</option>
+          </select>
+          <select id="job-select" aria-label="选择任务" disabled><option>暂无任务</option></select>
+        </div>
+        <div id="job-list" class="queue-list"></div>
+      </aside>
+      <main class="detail">
+        <header id="job-header" class="job-header" hidden>
+          <div class="job-heading">
+            <h2 id="job-title"></h2>
+            <span id="job-status" class="badge"></span>
+          </div>
+          <code id="job-id" class="job-id"></code>
+          <div id="confirm" class="confirm actions" hidden>
+            <span>取消后将终止此任务的运行。</span>
+            <button id="confirm-cancel" class="danger" type="button">确认取消</button>
+            <button id="dismiss-cancel" type="button">放弃</button>
+          </div>
+        </header>
+        <div id="tabs" class="tabs" role="tablist" aria-label="任务详情">
+          <button id="tab-timeline" data-tab="timeline" role="tab" aria-controls="tabpanel" type="button">实时进度</button>
+          <button id="tab-prompt" data-tab="prompt" role="tab" aria-controls="tabpanel" type="button">提示词原文</button>
+          <button id="tab-result" data-tab="result" role="tab" aria-controls="tabpanel" type="button">执行结果</button>
+          <button id="tab-diff" data-tab="diff" role="tab" aria-controls="tabpanel" type="button">代码变更</button>
+          <button id="tab-logs" data-tab="logs" role="tab" aria-controls="tabpanel" type="button">日志与文件</button>
+        </div>
+        <div id="tabpanel" class="tab-content" role="tabpanel" aria-labelledby="tab-timeline" tabindex="0"></div>
+      </main>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="manual-copy" aria-labelledby="manual-title">
+    <h2 id="manual-title">手动复制</h2>
+    <label for="copy-text">请使用系统快捷键复制已选中的内容。</label>
+    <textarea id="copy-text" readonly rows="5" spellcheck="false"></textarea>
+    <button id="close-copy" type="button">完成</button>
+  </dialog>
+  <script>/* INLINE_JS */</script>
+</body>
+</html>

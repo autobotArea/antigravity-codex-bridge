@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "<HOME>/.local/share/codex-bridge-mcp/server.py"
+      ],
+      "env": {
+        "CODEX_BIN": "<HOME>/.local/bin/codex",
+        "CODEX_BRIDGE_STATE_DIR": "<HOME>/.local/share/codex-bridge-mcp/jobs",
+        "PATH": "<HOME>/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      }
+    }
+  }
+}

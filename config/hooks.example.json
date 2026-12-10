@@ -1,0 +1,16 @@
+{
+  "codex-bridge-write-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits|mcp_tool|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e 'const fs=require(\"fs\"),os=require(\"os\"),path=require(\"path\");const W=new Set([\"write_file\",\"write_to_file\",\"edit_file\",\"replace_file_content\",\"multi_replace_file_content\",\"mcp_agy-fast_fast_apply_edits\",\"apply_edits\"]);const R=/(?:agy|antigravity)\\s*(?:直接|自己|亲自|来|本地|执行|改|写|做)|(?:单独|明确|直接)指定.{0,8}(?:agy|antigravity)|由\\s*(?:agy|antigravity)\\s*(?:直接|来|负责)?(?:执行|改|写|做)|(?:不|别|无需|不用).{0,6}(?:走|用|交给).{0,4}codex|direct[-_\\s]?agy|bypass[-_\\s]?codex/i;const ok=()=>process.stdout.write(JSON.stringify({decision:\"allow\"}));try{const raw=fs.readFileSync(0,\"utf8\");if(!raw||!raw.trim()){process.stdout.write(\"{}\");process.exit(0);}const p=JSON.parse(raw),tc=p.toolCall||{},n=String(tc.name||\"\").toLowerCase(),a=tc.args&&typeof tc.args===\"object\"?tc.args:{};const inner=String(a.ToolName||a.toolName||a.tool||\"\").toLowerCase();const isW=W.has(n)||((n===\"call_mcp_tool\"||n===\"mcp_tool\")&&(inner===\"apply_edits\"||inner===\"mcp_agy-fast_fast_apply_edits\"));if(!isW){ok();process.exit(0);}const ps=[],base=a.cwd||(a.Arguments&&a.Arguments.cwd)||p.cwd||\"\";const add=x=>{if(typeof x===\"string\"&&x.trim())ps.push(path.isAbsolute(x)?path.resolve(x):(base?path.resolve(base,x):path.resolve(x)));};add(a.Path||a.TargetFile||a.path||a.file_path);let ed=a.edits||(a.Arguments&&a.Arguments.edits);if(typeof ed===\"string\"){try{ed=JSON.parse(ed);}catch{ed=null;}}if(Array.isArray(ed))for(const it of ed)if(it&&it.path)add(it.path);const roots=[path.join(os.homedir(),\".gemini\",\"antigravity\",\"brain\")];if(typeof p.artifactDirectoryPath===\"string\"&&p.artifactDirectoryPath.trim())roots.push(p.artifactDirectoryPath);const inR=(t,r)=>{const rel=path.relative(path.resolve(r),path.resolve(t));return rel===\"\"||(!rel.startsWith(\"..\")&&!path.isAbsolute(rel));};if(ps.length>0&&ps.every(t=>roots.some(r=>inR(t,r)))){ok();process.exit(0);}if(R.test(String(p.lastUserInput||\"\"))){ok();process.exit(0);}process.stdout.write(JSON.stringify({decision:\"deny\",reason:\"全局执行门禁：默认所有工作区写入/修改必须通过 codex-bridge（codex_submit / codex_resume）委派给 Codex 执行，AGY 仅负责规划、派单、监控与独立验收。如需由 AGY 直接执行，请用户在指令中明确指定（如“单独指定 AGY 执行”或“不用走 Codex”）。\"}));}catch{process.stdout.write(\"{}\");}'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
