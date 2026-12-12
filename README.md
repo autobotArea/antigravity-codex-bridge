@@ -1,12 +1,16 @@
-# codex-bridge v1.2.0
+# codex-bridge v1.2.1
 
 在 Antigravity 中分析需求、编写任务规格并验收，在本机用 Codex 执行。codex-bridge 通过标准输入输出提供 MCP 服务，使用 Python 标准库，安装和运行均无需 `pip`。派单后立即返回 `job_id`，Codex CLI 在后台执行，Antigravity 可继续对话、查询任务状态或打开侧边栏监控。
 
 Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对同一 `session_id` 的并发派单。该保护覆盖 Bridge 能看到的任务。使用 Codex Desktop 或命令行操作同一会话或目录时，也要安排好写入顺序。Git 项目可在派单时设置 `worktree=true`，让支持该参数的 Codex CLI 在独立工作树执行。
 
-## 版本迭代说明（v1.2.0）
+## 版本迭代说明（v1.2.1）
 
-服务端和「Codex 监控」均已升级到 `1.2.0`。重载 MCP 后，检查 `initialize` 响应中的 `serverInfo.version`，应为 `1.2.0`。安装脚本的完成提示仍为 `1.1.0`。
+**请通过本地插件注册 Bridge。** 当前 Antigravity 从全局 `~/.gemini/config/mcp_config.json` 加载服务时，会忽略工具的 `_meta`。即使工具调用成功，左侧栏和侧窗格「+」菜单也没有「Codex 监控」，模型还会看到仅供面板使用的 `codex_monitor_snapshot`。
+
+安装器将插件放在 `~/.gemini/config/plugins/codex-bridge/`。Antigravity 将插件中的 `bridge` 服务命名为 `codex-bridge_bridge`，按 `codex_open_monitor` 的 `_meta["com.google.antigravity/ui"].entrypoints` 注册左侧栏（`global`）和侧窗格「+」（`aux_pane`）入口，并按 `_meta.ui.visibility: ["app"]` 对模型隐藏快照工具。
+
+插件和安装器版本为 `v1.2.1`。服务端和监控页面保持 `1.2.0`，因此 `initialize` 返回的 `serverInfo.version` 仍为 `1.2.0`。
 
 在[监控面板](#codex-监控面板)中，队列和任务标题下方会显示模型、推理强度和已记录的任务类型。历史任务或 `codex_resume` 缺少模型或强度时，面板会尝试从本地会话库补全。
 
@@ -47,7 +51,7 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 解压后进入发行包根目录，选择所需组件。
 
 ```bash
-# 必选组件：MCP Server 和 Antigravity Skill
+# 默认安装本地插件（MCP 配置、Skill）和 MCP Server
 ./install.sh
 
 # 附加默认路由规则
@@ -64,14 +68,21 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 | 组件 | 安装位置 | 用途 |
 | --- | --- | --- |
 | MCP Server | `~/.local/share/codex-bridge-mcp/` | 提供工具、后台执行及预构建监控页面 |
-| MCP 配置节点 | `~/.gemini/config/mcp_config.json` 中的 `mcpServers.codex-bridge` | 让 Antigravity 启动 Bridge |
-| Skill | `~/.gemini/config/skills/codex-bridge/SKILL.md` | 描述触发词、任务规格、派单和验收流程 |
-| 默认路由规则（可选） | `~/.gemini/config/rules/codex-bridge-default.md` | 默认由 AGY（Antigravity）规划和验收，由 Codex 执行工作区改动与构建测试 |
-| 写门禁（可选） | `~/.gemini/config/hooks.json` 中的 `codex-bridge-write-gate` | 在命中的 `PreToolUse` 写入工具调用前检查是否放行 |
+| 插件清单与图标 | `~/.gemini/config/plugins/codex-bridge/` 下的 `plugin.json` 和 `assets/logo.svg` | 声明插件名称、版本、图标和建议提示词 |
+| MCP 配置节点 | `~/.gemini/config/plugins/codex-bridge/mcp_config.json` 中的 `mcpServers.bridge` | 启动 Bridge 并加载 MCP App 元数据 |
+| Skill | `~/.gemini/config/plugins/codex-bridge/skills/codex-bridge/SKILL.md` | 描述触发词、任务规格、派单和验收流程 |
+| 默认路由规则（可选） | `~/.gemini/config/plugins/codex-bridge/rules/AGENTS.md` | 默认由 AGY（Antigravity）规划和验收，由 Codex 执行工作区改动与构建测试 |
+| 写门禁（可选） | `~/.gemini/config/plugins/codex-bridge/hooks.json` 中的 `codex-bridge-write-gate` | 在命中的 `PreToolUse` 写入工具调用前检查是否放行 |
 
 需要由 AGY 执行时，在当前请求中明确说「单独指定 AGY 执行」或「不用走 Codex」。规则也允许纯只读工作和对话 Artifact，Hook 对匹配的 Artifact 路径和明确豁免口令放行。两项增强分别生效，可按需安装。
 
-安装或修改配置后，在 Antigravity 中重载 MCP，或重启应用。先调用 `codex_list_jobs`，再用 `codex_open_monitor` 打开监控。首次安装后看到空队列属于正常状态。
+安装或修改配置后，重载 MCP 或重启 Antigravity。分别从左侧栏和侧窗格「+」菜单打开「Codex 监控」。也可调用 `codex_list_jobs` 和 `codex_open_monitor`。首次安装后看到空队列属于正常状态。
+
+### 从全局配置升级
+
+- 安装器先备份要改写的配置，在原文件旁生成带时间戳的 `.bak`。全局 MCP 配置只移除 `mcpServers["codex-bridge"]`。其他服务和顶层字段保留，安装器不改动 `~/.gemini/config/config.json`。
+- 旧版 `skills/codex-bridge` 目录或符号链接移至 `~/.gemini/config/plugin-backups/codex-bridge-<时间戳>/skills-codex-bridge`，避免重复加载。传入 `--with-default-rule` 时，旧版 `rules/codex-bridge-default.md` 也移到该备份目录。只有需要移动文件时才创建目录。
+- 传入 `--with-write-gate` 时，安装器只从全局 `hooks.json` 移除 `codex-bridge-write-gate`。未选的全局规则或门禁会保留并提示。稍后可以带相应参数重装。插件内的规则和门禁使用发行包模板，如有自定义内容，请从备份中按需合并。
 
 ## 手动安装
 
@@ -81,50 +92,56 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
    bridge_dir="$HOME/.local/share/codex-bridge-mcp"
    agy_config="$HOME/.gemini/config"
 
-   mkdir -p "$bridge_dir/app/src" "$agy_config/skills/codex-bridge"
+   plugin_dir="$agy_config/plugins/codex-bridge"
+   mkdir -p "$bridge_dir/app/src" "$plugin_dir/assets" "$plugin_dir/skills/codex-bridge"
    install -m 644 mcp-server/server.py mcp-server/monitor.html \
      mcp-server/test_server.py mcp-server/test_mcp_app.py "$bridge_dir/"
    install -m 644 mcp-server/app/package.json mcp-server/app/package-lock.json \
      mcp-server/app/build.mjs "$bridge_dir/app/"
    install -m 644 mcp-server/app/src/main.ts mcp-server/app/src/styles.css \
      mcp-server/app/src/template.html "$bridge_dir/app/src/"
-   install -m 644 skill/codex-bridge/SKILL.md "$agy_config/skills/codex-bridge/SKILL.md"
+   install -m 644 plugin/plugin.json "$plugin_dir/plugin.json"
+   install -m 644 plugin/assets/logo.svg "$plugin_dir/assets/logo.svg"
+   install -m 644 skill/codex-bridge/SKILL.md "$plugin_dir/skills/codex-bridge/SKILL.md"
    ```
 
 2. 打开 `config/mcp_config.example.json`，将 `<HOME>` 替换成自己的绝对主目录。用 `command -v python3` 和 `command -v codex` 查询实际路径，分别填入 `command` 和 `env.CODEX_BIN`。按需在 `env.PATH` 中加入 Git 与其他命令所在的目录。若 Codex 未在 `PATH` 中，检查 `~/.local/bin/codex`，macOS 上也可检查 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`。
-3. 若 `mcp_config.json` 存在，先备份，再把模板中的 `mcpServers.codex-bridge` 合并到原文件的 `mcpServers` 对象。保留该对象的其他键和原文件的其他顶层键。若文件首次创建，可直接保存调整后的完整模板。
+3. 将调整后的模板保存到插件的 `mcp_config.json`。已有文件先备份，只合并 `mcpServers.bridge`，保留其他服务和顶层键。`env.CODEX_BRIDGE_STATE_DIR` 应指向原运行目录中的 `jobs/`。
 
    ```bash
    stamp="$(date +%Y%m%d-%H%M%S)"
-   config_file="$agy_config/mcp_config.json"
+   config_file="$plugin_dir/mcp_config.json"
    if [ -f "$config_file" ]; then cp -p "$config_file" "$config_file.$stamp.bak"; fi
-   # 编辑并保存后，检查 JSON 语法
+   # 编辑并保存后执行
+   chmod 600 "$config_file"
    python3 -m json.tool "$config_file" >/dev/null
    ```
 
 4. 按需安装默认路由规则。目标文件存在时先建立带时间戳的备份。
 
    ```bash
-   rule_file="$agy_config/rules/codex-bridge-default.md"
-   mkdir -p "$agy_config/rules"
+   rule_file="$plugin_dir/rules/AGENTS.md"
+   mkdir -p "$plugin_dir/rules"
    if [ -f "$rule_file" ]; then cp -p "$rule_file" "$rule_file.$stamp.bak"; fi
-   install -m 644 rules/codex-bridge-default.md "$rule_file"
+   sed -n '/^# /,$p' rules/codex-bridge-default.md > "$rule_file"
+   head -n 1 "$rule_file"  # 首行应为 Markdown 标题，无 YAML 头
    ```
 
 5. 按需安装写门禁。先运行 `command -v node`，确认 Antigravity 启动时也能找到 Node.js。`hooks.json` 已存在时先备份，再将 `config/hooks.example.json` 中的顶层 `codex-bridge-write-gate` 键合并到原文件。新建时可直接使用完整示例。保存后用 `python3 -m json.tool` 检查。
 
    ```bash
-   hooks_file="$agy_config/hooks.json"
+   hooks_file="$plugin_dir/hooks.json"
    if [ -f "$hooks_file" ]; then cp -p "$hooks_file" "$hooks_file.$stamp.bak"; fi
    # 合并并保存后执行
+   chmod 600 "$hooks_file"
    python3 -m json.tool "$hooks_file" >/dev/null
    ```
 
-6. 重载 Antigravity MCP 或重启应用，再调用 `codex_list_jobs` 和 `codex_open_monitor`。
+6. 如有旧版安装，按[从全局配置升级](#从全局配置升级)中的范围备份并移除重复注册项，移走旧 Skill 及已迁移的规则。重载 MCP 或重启应用，检查左侧栏和侧窗格「+」两个入口。
 
 ## 环境变量
 
-在 MCP 配置的 `mcpServers.codex-bridge.env` 下设置环境变量。配置中的路径建议写成绝对路径。
+在 `~/.gemini/config/plugins/codex-bridge/mcp_config.json` 的 `mcpServers.bridge.env` 下设置环境变量。配置中的路径建议写成绝对路径。
 
 | 变量 | 作用与默认值 |
 | --- | --- |
@@ -138,7 +155,7 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 
 ## 11 个 MCP 工具
 
-参数列中的粗体表示必填。
+`tools/list` 返回 11 个工具。插件加载后，模型可见其中 10 个，`codex_monitor_snapshot` 仅供 MCP App 调用。参数列中的粗体表示必填。
 
 | 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
@@ -176,7 +193,7 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 
 ## 「Codex 监控」面板
 
-发行包提供预构建的 MCP App。Antigravity 可通过 `codex_open_monitor` 在侧边栏打开「Codex 监控」，也可通过支持的全局入口打开。指定 `job_id` 定位到某个任务，指定 `tab="logs"` 可直接查看日志。面板可筛选任务状态、切换任务和手动刷新，运行中的任务会定时刷新。
+发行包提供预构建的 MCP App。可从左侧栏、侧窗格「+」菜单或通过 `codex_open_monitor` 打开「Codex 监控」。指定 `job_id` 定位到某个任务，指定 `tab="logs"` 可直接查看日志。面板可筛选任务状态、切换任务和手动刷新，运行中的任务会定时刷新。
 
 | 视图 | 内容 |
 | --- | --- |
@@ -196,20 +213,24 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 
 ## 离线自检
 
-在发行包的 `mcp-server/` 或已安装的 `~/.local/share/codex-bridge-mcp/` 目录执行以下命令。两个脚本都应返回退出码 0。
+在发行包根目录执行以下命令，三个脚本都应返回退出码 0。
 
 ```bash
-python3 test_server.py && python3 test_mcp_app.py
+python3 test_install.py
+python3 mcp-server/test_server.py
+python3 mcp-server/test_mcp_app.py
 ```
 
 测试在临时目录创建模拟 CLI、模型缓存、会话索引和任务记录，结束后自动清理。无需登录或预先生成任务，也不会刷新真实模型缓存或改写历史任务。
 
+- `test_install.py` 在临时 HOME 中模拟 Codex 和 Node.js，检查插件安装、可选组件、旧版迁移、备份和重复安装。它按生成的配置启动服务，通过 stdio 检查两个入口和快照可见性。实际菜单显示需在 Antigravity 中核对。
 - `test_server.py` 检查同代路由、参数与元数据、续做保护、后台刷新和并发控制。刷新测试会暂停模拟 CLI，确认当前任务可以先完成，再检查下一单是否切换到新模型。
 - `test_mcp_app.py` 检查 11 个工具、监控资源、历史与续做任务的会话库补全、筛选、截断及 Git 差异。50 条任务压测覆盖有无运行信息两种情况，打开响应须小于 80,000 字节，快照须小于 650,000 字节。若同目录存在 `server.py.bak-20261203`，还会比对 9 个原工具的必填项与原属性。
 
 ## 代理、升级与常见问题
 
-- **Antigravity 找不到服务或工具。** 使用 `python3 -m json.tool ~/.gemini/config/mcp_config.json` 检查 JSON，确认 `command`、`args[0]` 均有效，然后重载 MCP 或重启 Antigravity。
+- **左侧栏和侧窗格「+」菜单找不到「Codex 监控」，或模型能调用快照工具？** 检查全局 `~/.gemini/config/mcp_config.json` 是否仍注册了 `codex-bridge`。当前 Antigravity 会忽略全局服务的工具 `_meta`。在发行包根目录重新运行 `./install.sh` 迁移注册，确认服务名为 `codex-bridge_bridge`，重载 MCP 或重启应用。原始 `tools/list` 仍会包含快照工具，这是正常的。
+- **Antigravity 找不到服务或工具。** 使用 `python3 -m json.tool ~/.gemini/config/plugins/codex-bridge/mcp_config.json >/dev/null` 检查 JSON，确认 `mcpServers.bridge` 中的 `command`、`args[0]` 均有效，然后重载 MCP 或重启 Antigravity。
 - **派单报 `Failed to launch Codex CLI`。** 检查 `env.CODEX_BIN` 是否为可执行文件的绝对路径，在终端验证该文件的 `--version` 和 `login status`。使用版本管理器安装 CLI 时，切换版本后重新核对路径。
 - **终端能连 Codex，Antigravity 派单时超时。** 图形应用的子进程可能没有继承终端的代理环境。可编写包装脚本，在其中设置本机代理并用 `exec` 转发全部参数，再将 `env.CODEX_BIN` 指向该脚本。以下端口和 CLI 路径是示例，请按本机配置调整并执行 `chmod +x`。
 
@@ -220,14 +241,15 @@ python3 test_server.py && python3 test_mcp_app.py
   exec "$HOME/.local/bin/codex" "$@"
   ```
 
-- **工具能返回数据，侧边栏没有面板。** 检查 Antigravity 是否支持 MCP Apps，确认 `monitor.html` 存在，以及 `CODEX_BRIDGE_APP_HTML` 指向有效的 UTF-8 HTML。也可用 `codex_job_status` 和 `codex_job_result` 查看进度和结果。
+- **入口可见，面板无法加载。** 确认运行目录中的 `monitor.html` 存在。若设置了 `CODEX_BRIDGE_APP_HTML`，检查它是否指向有效的 UTF-8 HTML。也可用 `codex_job_status` 和 `codex_job_result` 查看进度和结果。
 - **续做找不到会话或提示占用。** 检查 `CODEX_HOME` 与目标 `session_id`，必要时显式给出 `cwd`。如有同一会话或同目录的运行中任务，等待结束或先取消。新建任务需并行改动时，可在支持的 Git 仓库里选择 `worktree=true`。
-- **写门禁没有生效。** 确认 `hooks.json` 包含 `codex-bridge-write-gate`，并检查 `node` 是否在 Antigravity 的 Hook 环境 `PATH` 中。终端通过版本管理器找到的 `node` 路径可能需要另行配置给应用。修改后重启 Antigravity。
-- **升级。** 用新发行包重新执行安装命令。现有 `jobs/` 会保留。安装会重建 `mcpServers.codex-bridge` 节点，如配置过模型策略、推理强度、缓存有效期、代理包装、独立状态目录或自定义 HTML，请从带时间戳的 `.bak` 中取回对应字段。重载 Antigravity 后再派单。
+- **写门禁没有生效。** 确认插件目录的 `hooks.json` 包含 `codex-bridge-write-gate`，并检查 `node` 是否在 Antigravity 的 Hook 环境 `PATH` 中。终端通过版本管理器找到的 `node` 路径可能需要另行配置给应用。修改后重启 Antigravity。
+- **升级。** 用新发行包重新执行安装命令。现有 `jobs/` 会保留。安装会重建 `mcpServers.bridge` 节点，如配置过模型策略、推理强度、缓存有效期、代理包装、独立状态目录或自定义 HTML，请从带时间戳的 `.bak` 中取回对应字段。重载 Antigravity 后再派单。
 
 ## 卸载
 
 1. 在 Antigravity 中检查运行中任务，等待结束或调用 `codex_job_cancel`，再停止或退出应用。
-2. 备份 `~/.gemini/config/mcp_config.json`，删除 `mcpServers` 内的 `codex-bridge` 键。若启用写门禁，备份 `hooks.json` 并删除其中的 `codex-bridge-write-gate` 键。
-3. 移除 `~/.gemini/config/skills/codex-bridge/SKILL.md` 和已安装的 `~/.gemini/config/rules/codex-bridge-default.md`。在 `~/.local/share/codex-bridge-mcp/` 中移除 `server.py`、`monitor.html`、`test_server.py`、`test_mcp_app.py` 及 `app/`。需要保留历史时，继续保管 `jobs/` 或自定义任务目录。若要清理历史，请在确认备份后单独处理。
-4. 重启 Antigravity，确认 Bridge 工具已移除。
+2. 将 `~/.gemini/config/plugins/codex-bridge/` 整个目录移到插件目录之外备份，插件中的 MCP 服务、Skill、规则和门禁随之停用。如有其他自定义服务或 Hook，先将它们迁到仍会加载的配置中。
+3. 若升级时保留了全局规则或门禁，按需备份并移走 `~/.gemini/config/rules/codex-bridge-default.md`，或只删除全局 `hooks.json` 中的 `codex-bridge-write-gate`。旧版全局 MCP 注册若仍存在，只移除 `mcpServers["codex-bridge"]`。保留其他条目和 `plugin-backups/`。
+4. 在 `~/.local/share/codex-bridge-mcp/` 中移除 `server.py`、`monitor.html`、`test_server.py`、`test_mcp_app.py` 及 `app/`。保留 `jobs/` 或自定义任务目录。若要清理历史，请在确认备份后单独处理。
+5. 重启 Antigravity，确认 Bridge 工具和两个「Codex 监控」入口已移除。

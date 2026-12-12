@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex-bridge": {
+    "bridge": {
       "command": "/usr/bin/python3",
       "args": [
         "<HOME>/.local/share/codex-bridge-mcp/server.py"

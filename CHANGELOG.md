@@ -1,5 +1,13 @@
 # 版本记录
 
+## v1.2.1（2026-12-12）
+
+- **修复「Codex 监控」入口和工具可见性。** 改用本地 Antigravity 插件注册 `bridge` 服务，避免全局 MCP 配置忽略工具 `_meta`。恢复左侧栏（`global`）和侧窗格「+」（`aux_pane`）入口，按 `visibility: ["app"]` 将 `codex_monitor_snapshot` 限于面板使用。
+- **迁移旧版安装。** 备份后仅移除全局 MCP 的 `codex-bridge` 条目，将旧 Skill 移入 `plugin-backups/`。保留其他服务、配置字段和 `jobs/`。
+- **规则和门禁随插件管理。** `--with-default-rule` 安装去掉 YAML 头的 `rules/AGENTS.md`，`--with-write-gate` 合并插件内的 `hooks.json`。只迁移选中的全局规则或门禁，未选项保留并提示。
+- **修正安装版本提示。** `install.sh` 从 `plugin/plugin.json` 读取版本并显示 `v1.2.1`。MCP 服务的 `serverInfo.version` 保持 `1.2.0`。
+- **新增离线安装测试。** `test_install.py` 用临时 HOME 验证安装、迁移、重装和任务目录保护，并通过 stdio 检查安装后服务的入口和可见性元数据。
+
 ## v1.2.0（2026-12-12）
 
 - **按最新代际派单。** 每次派单读取本地模型缓存。编码优先选同代 `sol`，设计、验证和审查优先选同代 `astra`。首选系列缺席时仍留在最新一代。可以用 `task_type` 指定任务类型，用 `model` 指定模型。

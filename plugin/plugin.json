@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "1.2.1",
+  "description": "Bridge Antigravity to local Codex CLI asynchronously with the native Codex 监控 MCP App side pane (live progress, prompt transparency, results, git diff, and job cancellation).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex 监控",
+    "列出本地 Codex 会话",
+    "委派 Codex 修改代码并运行测试"
+  ]
+}
