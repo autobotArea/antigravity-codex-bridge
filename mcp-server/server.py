@@ -16,11 +16,37 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TextIO, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, TextIO, Tuple
+
+
+def model_cache_ttl_sec() -> int:
+    try:
+        ttl = int(os.environ.get("CODEX_BRIDGE_MODEL_CACHE_TTL_SEC", "21600"))
+        if ttl >= 0:
+            return ttl
+    except ValueError:
+        pass
+    return 21600
 
 
 CODEX_BIN = os.environ.get("CODEX_BIN") or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")))
+DEFAULT_MODEL_STRATEGY = os.environ.get("CODEX_BRIDGE_MODEL_STRATEGY", "latest").strip() or "latest"
+DEFAULT_REASONING_EFFORT = os.environ.get("CODEX_BRIDGE_DEFAULT_REASONING_EFFORT", "high").strip()
+MODEL_CACHE_TTL_SEC = model_cache_ttl_sec()
+MODEL_REFRESH_TIMEOUT_SEC = 15
+MODEL_REFRESH_MIN_INTERVAL_SEC = 300
+AUTO_MODELS = ("latest", "auto")
+TASK_TYPES = ("auto", "coding", "design", "verification", "review")
+DESIGN_PROMPT = re.compile(
+    r"架构设计|技术方案|方案评审|根因|跨模块|验收|验证|审查|评审|\b(design|architecture|root\s+cause|verify|verification|audit|review)\b",
+    re.IGNORECASE,
+)
+MODEL_SLUG = re.compile(r"^gpt-(\d+)(?:\.(\d+))?-([a-z0-9_-]+)$", re.IGNORECASE)
+ROUTING_FIELDS = {
+    "model": 120, "model_source": 64, "task_type": 40, "reasoning_effort": 40,
+    "reasoning_effort_source": 64, "models_cache_fetched_at": 48,
+}
 STATE_DIR = Path(
     os.environ.get(
         "CODEX_BRIDGE_STATE_DIR",
@@ -46,6 +72,9 @@ STDOUT_LOCK = threading.Lock()
 JOB_META_LOCK = threading.Lock()
 ACTIVE_PROCS_LOCK = threading.Lock()
 ACTIVE_PROCS: Dict[str, subprocess.Popen] = {}
+_refresh_lock = threading.Lock()
+_refresh_in_flight = False
+_last_refresh_attempt_ts: Optional[float] = None
 
 
 class ToolError(Exception):
@@ -69,6 +98,181 @@ def build_subprocess_env() -> Dict[str, str]:
             parts.insert(0, extra)
     env["PATH"] = os.pathsep.join(parts)
     return env
+
+
+class ModelsCache(NamedTuple):
+    models: List[Dict[str, Any]]
+    fetched_at: str
+    timestamp: float
+
+
+def read_models_cache() -> Optional[ModelsCache]:
+    try:
+        with (CODEX_HOME / "models_cache.json").open(encoding="utf-8") as stream:
+            data = json.load(stream)
+            if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+                return None
+            fetched_at = data.get("fetched_at")
+            try:
+                if not isinstance(fetched_at, str):
+                    raise ValueError
+                # Python 3.9 expects +00:00 and either 3 or 6 fractional digits.
+                stamp = re.sub(r"\.(\d+)(?=Z$|\+00:00$)", lambda m: "." + m[1][:6].ljust(6, "0"), fetched_at)
+                parsed = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    raise ValueError
+                timestamp = parsed.timestamp()
+            except (ValueError, OverflowError, OSError):
+                timestamp = os.fstat(stream.fileno()).st_mtime
+                fetched_at = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).isoformat()
+        models = [item for item in data["models"] if isinstance(item, dict)]
+        return ModelsCache(models, fetched_at, timestamp)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def _refresh_models_cache() -> None:
+    global _refresh_in_flight
+    try:
+        subprocess.run(
+            [CODEX_BIN, "debug", "models"], env=build_subprocess_env(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=MODEL_REFRESH_TIMEOUT_SEC,
+        )
+    except Exception:
+        pass
+    finally:
+        with _refresh_lock:
+            _refresh_in_flight = False
+
+
+def maybe_refresh_models_cache_async() -> Optional[ModelsCache]:
+    """Use one snapshot for this dispatch. Only later dispatches see refresh results."""
+    global _refresh_in_flight, _last_refresh_attempt_ts
+    cache = read_models_cache()
+    if not MODEL_CACHE_TTL_SEC or (cache and utc_now_ts() - cache.timestamp <= MODEL_CACHE_TTL_SEC):
+        return cache
+
+    with _refresh_lock:
+        now = time.monotonic()
+        if _refresh_in_flight or (
+            _last_refresh_attempt_ts is not None and now - _last_refresh_attempt_ts < MODEL_REFRESH_MIN_INTERVAL_SEC
+        ):
+            return cache
+        _refresh_in_flight = True
+        _last_refresh_attempt_ts = now
+    try:
+        threading.Thread(target=_refresh_models_cache, name="models-refresh", daemon=True).start()
+    except Exception:
+        with _refresh_lock:
+            _refresh_in_flight = False
+    return cache
+
+
+def resolve_task_type(task_type: Any, mode: str, sandbox: str, prompt: str) -> str:
+    if task_type not in TASK_TYPES:
+        raise ToolError(f"Invalid task_type {task_type!r}. Must be one of: {TASK_TYPES}")
+    if task_type != "auto":
+        return task_type
+    if mode == "review":
+        return "review"
+    if sandbox == "read-only":
+        return "verification"
+    return "design" if DESIGN_PROMPT.search(prompt) else "coding"
+
+
+def model_priority(item: Dict[str, Any]) -> int:
+    try:
+        return int(item.get("priority", 999999))
+    except (ValueError, TypeError, OverflowError):
+        return 999999
+
+
+def latest_model(
+    models: List[Dict[str, Any]], preferred_family: str
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    public = [
+        m for m in models
+        if m.get("visibility") == "list" and m.get("supported_in_api") is True
+        and m.get("upgrade") is None and isinstance(m.get("slug"), str) and m["slug"].strip()
+    ]
+    parsed = []
+    for item in public:
+        match = MODEL_SLUG.fullmatch(item["slug"])
+        if match:
+            try:
+                version = (int(match[1]), int(match[2] or 0))
+            except ValueError:
+                continue
+            parsed.append((version, match[3].lower(), item))
+    if not parsed:
+        if public:
+            return min(public, key=model_priority), "models_cache_priority_fallback"
+        return None, "codex_config_fallback"
+
+    latest_gen = max(version for version, _, _ in parsed)
+    same_gen = [(family, item) for version, family, item in parsed if version == latest_gen]
+    family, selected = min(same_gen, key=lambda pair: (pair[0] != preferred_family, model_priority(pair[1])))
+    if family == preferred_family:
+        return selected, f"models_cache_latest_gen_{preferred_family}"
+    return selected, "models_cache_latest_gen_fallback"
+
+
+def resolve_effort(
+    requested: Optional[str], mode: str, model: Dict[str, Any]
+) -> Tuple[Optional[str], str]:
+    if requested is None and mode == "resume":
+        return None, "session_inherited"
+    candidate = requested.strip() if requested is not None else DEFAULT_REASONING_EFFORT
+    if not candidate or candidate.lower() == "config":
+        return None, "codex_config"
+    levels = model.get("supported_reasoning_levels")
+    if isinstance(levels, list) and not any(
+        isinstance(level, dict) and level.get("effort") == candidate for level in levels
+    ):
+        default = model.get("default_reasoning_level")
+        if isinstance(default, str) and default.strip():
+            return default.strip(), "model_default_fallback"
+        return None, "codex_config_fallback"
+    if requested is not None:
+        return candidate, "explicit"
+    return candidate, "default_high" if candidate == "high" else "env_default"
+
+
+def resolve_model_and_effort(args: Dict[str, Any], mode: str, sandbox: str) -> Dict[str, Any]:
+    task_type = resolve_task_type(args.get("task_type", "auto"), mode, sandbox, args.get("prompt") or "")
+    for name in ("model", "reasoning_effort"):
+        if name in args and not isinstance(args[name], str):
+            raise ToolError(f"Parameter '{name}' must be a string when provided.")
+    cache = maybe_refresh_models_cache_async()
+    models = cache.models if cache else []
+    requested = args.get("model", "").strip()
+    strategy = DEFAULT_MODEL_STRATEGY.lower()
+    selected = None
+    if requested and requested.lower() not in AUTO_MODELS:
+        model, source = requested, "explicit"
+    elif mode == "resume" and not requested:
+        model, source = None, "session_inherited"
+    elif requested.lower() in AUTO_MODELS or strategy in AUTO_MODELS:
+        selected, source = latest_model(models, "sol" if task_type == "coding" else "astra")
+        model = selected["slug"] if selected else None
+    elif strategy == "config":
+        model, source = None, "codex_config"
+    else:
+        model, source = DEFAULT_MODEL_STRATEGY, "env_override"
+
+    if model and selected is None:
+        selected = next((m for m in models if m.get("slug") == model), None)
+    effort, effort_source = resolve_effort(args.get("reasoning_effort"), mode, selected or {})
+    return {
+        "model": model, "model_source": source, "task_type": task_type,
+        "reasoning_effort": effort, "reasoning_effort_source": effort_source,
+        "models_cache_fetched_at": cache.fetched_at if cache else None,
+    }
+
+
+def routing_metadata(meta: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: meta.get(key) for key in ROUTING_FIELDS}
 
 
 def ensure_state_dir() -> None:
@@ -540,28 +744,14 @@ def tool_codex_submit(args: Dict[str, Any]) -> Dict[str, Any]:
     sandbox = validate_sandbox(args.get("sandbox", "workspace-write"))
     worktree = bool(args.get("worktree", False))
     allow_concurrent_cwd = bool(args.get("allow_concurrent_cwd", False))
-    model = args.get("model")
     profile = args.get("profile")
-    add_dirs = args.get("add_dirs")
     images = args.get("images")
     ephemeral = bool(args.get("ephemeral", False))
     skip_git_repo_check = bool(args.get("skip_git_repo_check", False))
 
     check_conflict_guards(cwd, sandbox, worktree, allow_concurrent_cwd)
 
-    def build_cmd(last_msg_path: Path) -> List[str]:
-        cmd = [CODEX_BIN, "-C", str(cwd), "-s", sandbox, "-a", "never"]
-        if profile:
-            cmd.extend(["-p", str(profile)])
-        if add_dirs:
-            if not isinstance(add_dirs, list):
-                raise ToolError("Parameter 'add_dirs' must be an array of directory paths.")
-            for d in add_dirs:
-                d_path = validate_cwd(str(d))
-                cmd.extend(["--add-dir", str(d_path)])
-        cmd.extend(["exec", "--json", "-o", str(last_msg_path)])
-        if model:
-            cmd.extend(["-m", str(model)])
+    def append_args(cmd: List[str]) -> None:
         if worktree:
             cmd.append("--worktree")
         if ephemeral:
@@ -570,34 +760,62 @@ def tool_codex_submit(args: Dict[str, Any]) -> Dict[str, Any]:
             cmd.append("--skip-git-repo-check")
         append_images(cmd, images)
         cmd.append("-")
-        return cmd
 
     return launch_with_builder(
+        args=args,
         mode="exec",
         cwd=cwd,
         sandbox=sandbox,
         worktree=worktree,
         prompt_text=prompt,
-        build_cmd=build_cmd,
-        extra_meta={"model": model, "profile": profile},
+        append_args=append_args,
+        extra_meta={"profile": profile},
     )
 
 
+def build_exec_command(
+    args: Dict[str, Any], mode: str, cwd: Path, sandbox: str, last_msg_path: Path, routing: Dict[str, Any]
+) -> List[str]:
+    cmd = [CODEX_BIN]
+    if routing["reasoning_effort"]:
+        cmd.extend(["-c", f'model_reasoning_effort={json.dumps(routing["reasoning_effort"])}'])
+    cmd.extend(["-C", str(cwd), "-s", sandbox, "-a", "never"])
+    if mode == "exec":
+        if args.get("profile"):
+            cmd.extend(["-p", str(args["profile"])])
+        add_dirs = args.get("add_dirs") or []
+        if not isinstance(add_dirs, list):
+            raise ToolError("Parameter 'add_dirs' must be an array of directory paths.")
+        for directory in add_dirs:
+            cmd.extend(["--add-dir", str(validate_cwd(str(directory)))])
+    cmd.append("exec")
+    if mode != "exec":
+        cmd.append(mode)
+    cmd.extend(["--json", "-o", str(last_msg_path)])
+    if routing["model"]:
+        cmd.extend(["-m", routing["model"]])
+    return cmd
+
+
 def launch_with_builder(
+    args: Dict[str, Any],
     mode: str,
     cwd: Path,
     sandbox: str,
     worktree: bool,
     prompt_text: Optional[str],
-    build_cmd: Any,
-    extra_meta: Optional[Dict[str, Any]] = None,
+    append_args: Callable[[List[str]], None],
+    extra_meta: Dict[str, Any],
 ) -> Dict[str, Any]:
+    routing = resolve_model_and_effort(args, mode, sandbox)
+    extra_meta = {**extra_meta, **routing}
     ensure_state_dir()
     job_id = f"codex-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
     job_dir = STATE_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
     last_msg_path = job_dir / "last_message.md"
-    cmd = build_cmd(last_msg_path)
+    cmd = build_exec_command(args, mode, cwd, sandbox, last_msg_path, routing)
+    append_args(cmd)
+    job_dir.mkdir(parents=True, exist_ok=True)
 
     prompt_path = job_dir / "prompt.md"
     events_path = job_dir / "events.jsonl"
@@ -665,8 +883,7 @@ def launch_with_builder(
             "last_message": str(last_msg_path),
         },
     }
-    if extra_meta:
-        meta.update(extra_meta)
+    meta.update(extra_meta)
 
     with JOB_META_LOCK:
         atomic_write_json(meta_path, meta)
@@ -704,6 +921,7 @@ def launch_with_builder(
         "sandbox": sandbox,
         "worktree": worktree,
         "job_dir": str(job_dir),
+        **routing,
     }
 
 
@@ -730,7 +948,6 @@ def tool_codex_resume(args: Dict[str, Any]) -> Dict[str, Any]:
     sandbox = validate_sandbox(args.get("sandbox", "workspace-write"))
     worktree = bool(args.get("worktree", False))
     allow_concurrent_cwd = bool(args.get("allow_concurrent_cwd", False))
-    model = args.get("model")
     images = args.get("images")
     skip_git_repo_check = bool(args.get("skip_git_repo_check", False))
 
@@ -742,27 +959,23 @@ def tool_codex_resume(args: Dict[str, Any]) -> Dict[str, Any]:
         target_session_id=session_id,
     )
 
-    def build_cmd(last_msg_path: Path) -> List[str]:
-        cmd = [CODEX_BIN, "-C", str(cwd), "-s", sandbox, "-a", "never"]
-        cmd.extend(["exec", "resume", "--json", "-o", str(last_msg_path)])
-        if model:
-            cmd.extend(["-m", str(model)])
+    def append_args(cmd: List[str]) -> None:
         if worktree:
             cmd.append("--worktree")
         if skip_git_repo_check or (not worktree and not is_git_repo(cwd)):
             cmd.append("--skip-git-repo-check")
         append_images(cmd, images)
         cmd.extend([session_id, "-"])
-        return cmd
 
     return launch_with_builder(
+        args=args,
         mode="resume",
         cwd=cwd,
         sandbox=sandbox,
         worktree=worktree,
         prompt_text=prompt,
-        build_cmd=build_cmd,
-        extra_meta={"target_session_id": session_id, "model": model},
+        append_args=append_args,
+        extra_meta={"target_session_id": session_id},
     )
 
 
@@ -778,33 +991,28 @@ def tool_codex_fork(args: Dict[str, Any]) -> Dict[str, Any]:
     sandbox = validate_sandbox(args.get("sandbox", "workspace-write"))
     worktree = bool(args.get("worktree", False))
     allow_concurrent_cwd = bool(args.get("allow_concurrent_cwd", False))
-    model = args.get("model")
     images = args.get("images")
     skip_git_repo_check = bool(args.get("skip_git_repo_check", False))
 
     check_conflict_guards(cwd, sandbox, worktree, allow_concurrent_cwd)
 
-    def build_cmd(last_msg_path: Path) -> List[str]:
-        cmd = [CODEX_BIN, "-C", str(cwd), "-s", sandbox, "-a", "never"]
-        cmd.extend(["exec", "fork", "--json", "-o", str(last_msg_path)])
-        if model:
-            cmd.extend(["-m", str(model)])
+    def append_args(cmd: List[str]) -> None:
         if worktree:
             cmd.append("--worktree")
         if skip_git_repo_check or (not worktree and not is_git_repo(cwd)):
             cmd.append("--skip-git-repo-check")
         append_images(cmd, images)
         cmd.extend([session_id, "-"])
-        return cmd
 
     return launch_with_builder(
+        args=args,
         mode="fork",
         cwd=cwd,
         sandbox=sandbox,
         worktree=worktree,
         prompt_text=prompt,
-        build_cmd=build_cmd,
-        extra_meta={"parent_session_id": session_id, "model": model},
+        append_args=append_args,
+        extra_meta={"parent_session_id": session_id},
     )
 
 
@@ -814,29 +1022,12 @@ def tool_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
     commit = args.get("commit")
     uncommitted = bool(args.get("uncommitted", True))
     prompt = args.get("prompt")
-    model = args.get("model")
 
     if prompt is not None and not isinstance(prompt, str):
         raise ToolError("Parameter 'prompt' must be a string when provided.")
     prompt_text = prompt if (prompt and prompt.strip()) else None
 
-    def build_cmd(last_msg_path: Path) -> List[str]:
-        cmd = [
-            CODEX_BIN,
-            "-C",
-            str(cwd),
-            "-s",
-            "read-only",
-            "-a",
-            "never",
-            "exec",
-            "review",
-            "--json",
-            "-o",
-            str(last_msg_path),
-        ]
-        if model:
-            cmd.extend(["-m", str(model)])
+    def append_args(cmd: List[str]) -> None:
         if base:
             cmd.extend(["--base", str(base)])
         elif commit:
@@ -847,16 +1038,16 @@ def tool_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
             cmd.append("--skip-git-repo-check")
         if prompt_text is not None:
             cmd.append("-")
-        return cmd
 
     return launch_with_builder(
+        args=args,
         mode="review",
         cwd=cwd,
         sandbox="read-only",
         worktree=False,
         prompt_text=prompt_text,
-        build_cmd=build_cmd,
-        extra_meta={"model": model, "base": base, "commit": commit},
+        append_args=append_args,
+        extra_meta={"base": base, "commit": commit},
     )
 
 
@@ -900,6 +1091,7 @@ def tool_codex_job_status(args: Dict[str, Any]) -> Dict[str, Any]:
         "event_count": parsed["event_count"],
         "recent_events": parsed["recent_events"],
         "stderr_tail": read_tail_lines(job_dir / "stderr.log", max_lines=20),
+        **routing_metadata(meta),
     }
 
 
@@ -961,6 +1153,7 @@ def tool_codex_job_result(args: Dict[str, Any]) -> Dict[str, Any]:
         "last_message": last_message,
         "stderr_tail": read_tail_lines(job_dir / "stderr.log", max_lines=30),
         "artifacts": meta.get("artifacts", {}),
+        **routing_metadata(meta),
     }
 
     if include_git_diff and meta.get("cwd"):
@@ -1297,7 +1490,7 @@ def monitor_selection(args: Dict[str, Any], limit: int, status: str) -> Tuple[Li
 
 def monitor_metadata(meta: Dict[str, Any], parsed: Dict[str, Any]) -> Dict[str, Any]:
     fields = {"job_id": 255, "mode": 40, "status": 40, "sandbox": 40, "cwd": 4096, "created_at": 48,
-              "finished_at": 48, "codex_session_id": 160, "model": 120, "profile": 120, "target_session_id": 160}
+              "finished_at": 48, "codex_session_id": 160, "profile": 120, "target_session_id": 160, **ROUTING_FIELDS}
     compact: Dict[str, Any] = {key: monitor_text(meta.get(key), limit) or None for key, limit in fields.items()}
     compact["codex_session_id"] = compact["codex_session_id"] or parsed["session_id"]
     for key in ("exit_code", "pid", "worktree"):
@@ -1447,6 +1640,15 @@ def tool_codex_monitor_snapshot(args: Dict[str, Any]) -> Dict[str, Any]:
     }, "active_job", 649000)
 
 
+TASK_TYPE_SCHEMA = {"type": "string", "enum": list(TASK_TYPES), "default": "auto"}
+REASONING_EFFORT_SCHEMA = {
+    "type": "string",
+    "description": (
+        "Optional reasoning effort override (e.g. 'high', 'xhigh', 'max'). "
+        "Defaults to 'high' on new/fork/review jobs; omitted on resume unless explicitly set."
+    ),
+}
+
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "codex_list_sessions",
@@ -1484,6 +1686,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "worktree": {"type": "boolean", "default": False},
                 "model": {"type": "string"},
+                "task_type": TASK_TYPE_SCHEMA,
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
                 "profile": {"type": "string"},
                 "images": {"type": "array", "items": {"type": "string"}},
                 "add_dirs": {"type": "array", "items": {"type": "string"}},
@@ -1514,6 +1718,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "worktree": {"type": "boolean", "default": False},
                 "model": {"type": "string"},
+                "task_type": TASK_TYPE_SCHEMA,
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
                 "images": {"type": "array", "items": {"type": "string"}},
                 "skip_git_repo_check": {"type": "boolean", "default": False},
                 "allow_concurrent_cwd": {"type": "boolean", "default": False},
@@ -1541,6 +1747,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "worktree": {"type": "boolean", "default": False},
                 "model": {"type": "string"},
+                "task_type": TASK_TYPE_SCHEMA,
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
                 "images": {"type": "array", "items": {"type": "string"}},
                 "skip_git_repo_check": {"type": "boolean", "default": False},
                 "allow_concurrent_cwd": {"type": "boolean", "default": False},
@@ -1561,6 +1769,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "uncommitted": {"type": "boolean", "default": True},
                 "prompt": {"type": "string"},
                 "model": {"type": "string"},
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
             },
             "required": ["cwd"],
             "additionalProperties": False,
@@ -1739,7 +1948,7 @@ def handle_request(req: Dict[str, Any]) -> None:
             {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                "serverInfo": {"name": "codex-bridge", "version": "1.1.0"},
+                "serverInfo": {"name": "codex-bridge", "version": "1.2.0"},
             },
         )
         return
@@ -1831,6 +2040,8 @@ def handle_request(req: Dict[str, Any]) -> None:
 
 def main() -> None:
     ensure_state_dir()
+    if DEFAULT_MODEL_STRATEGY.lower() in AUTO_MODELS:
+        maybe_refresh_models_cache_async()
     while True:
         raw = sys.stdin.buffer.readline()
         if not raw:

@@ -12,7 +12,7 @@ import signal
 import subprocess
 import tempfile
 
-from test_server import McpClient
+from test_server import McpClient, offline_env
 
 
 ROOT = Path(__file__).resolve().parent
@@ -26,9 +26,9 @@ HTML_LIMIT = 10 * 1024 * 1024
 
 
 @contextmanager
-def client_for(**changes):
-    env = os.environ.copy()
-    env.pop("CODEX_BRIDGE_APP_HTML", None)
+def client_for(state_dir, **changes):
+    env = offline_env(state_dir.parent)
+    env["CODEX_BRIDGE_STATE_DIR"] = str(state_dir)
     env.update({key: str(value) for key, value in changes.items()})
     client = McpClient(env)
     try:
@@ -41,7 +41,7 @@ def client_for(**changes):
             "clientInfo": {"name": "codex-monitor-test", "version": "1"},
         })["result"]
         assert init["capabilities"] == {"tools": {"listChanged": False}, "resources": {"listChanged": False}}
-        assert init["serverInfo"] == {"name": "codex-bridge", "version": "1.1.0"}
+        assert init["serverInfo"] == {"name": "codex-bridge", "version": "1.2.0"}
         client.notify("notifications/initialized")
         yield client
     finally:
@@ -104,10 +104,30 @@ def test_protocol(client):
     assert (parser.scripts, parser.styles) == (1, 1)
     missing = client.request("resources/read", {"uri": "ui://codex-bridge/missing.html"})["error"]
     assert missing["code"] == -32602 and "Unknown resource uri" in missing["message"]
-    print(f"OK initialize 1.1.0 and MCP resource: {len(html)} bytes, 1 inline script, 1 inline stylesheet, 0 external references")
+    print(f"OK initialize 1.2.0 and MCP resource: {len(html)} bytes, 1 inline script, 1 inline stylesheet, 0 external references")
 
     tools = {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
     assert set(tools) == LEGACY | {"codex_open_monitor", "codex_monitor_snapshot"}
+    additions = {
+        "codex_submit": {"task_type", "reasoning_effort"},
+        "codex_resume": {"task_type", "reasoning_effort"},
+        "codex_fork": {"task_type", "reasoning_effort"},
+        "codex_review": {"reasoning_effort"},
+    }
+    for name, tool in tools.items():
+        schema = tool["inputSchema"]
+        assert schema["additionalProperties"] is False
+        properties = schema["properties"]
+        added = additions.get(name, set())
+        assert set(properties) & {"task_type", "reasoning_effort"} == added
+        assert added.isdisjoint(schema.get("required", []))
+        if "task_type" in added:
+            assert properties["task_type"] == {
+                "type": "string", "enum": ["auto", "coding", "design", "verification", "review"], "default": "auto",
+            }
+        if "reasoning_effort" in added:
+            assert properties["reasoning_effort"]["type"] == "string"
+            assert "high" in properties["reasoning_effort"]["description"]
     opening = tools["codex_open_monitor"]
     entries = opening["_meta"]["com.google.antigravity/ui"]["entrypoints"]
     assert {(entry["type"], entry["title"]) for entry in entries} == {("aux_pane", "Codex 监控"), ("global", "Codex 监控")}
@@ -122,10 +142,34 @@ def test_protocol(client):
     if backup.is_file():
         tree = ast.parse(backup.read_text(encoding="utf-8"))
         baseline, = [node.value for node in tree.body if isinstance(node, ast.AnnAssign) and node.target.id == "TOOL_DEFINITIONS"]
-        assert {name: tools[name] for name in LEGACY} == {item["name"]: item for item in ast.literal_eval(baseline)}
-        print("OK tools/list: 9 original definitions identical to backup, aux_pane + global, app-only snapshot")
+        originals = {item["name"]: item for item in ast.literal_eval(baseline)}
+        assert set(originals) == LEGACY
+        for name, original in originals.items():
+            previous = original["inputSchema"]
+            current = tools[name]["inputSchema"]
+            assert current.get("required", []) == previous.get("required", []), name
+            assert set(current["properties"]) == set(previous["properties"]) | additions.get(name, set()), name
+            for key, definition in previous["properties"].items():
+                assert current["properties"][key] == definition, (name, key)
+        print("OK tools/list: 9 compatible backup schemas, only optional routing fields added")
     else:
         print("OK tools/list: 9 original names, aux_pane + global, app-only snapshot")
+
+
+def make_history_fixture(root):
+    # A completed pre-1.2 job with no routing fields. Never reconcile the installed jobs directory.
+    job = make_job(root / "history", "offline-job", root, "completed", 1)
+    (job / "prompt.md").write_text("Inspect the example\n", encoding="utf-8")
+    (job / "last_message.md").write_text("Inspection complete\n", encoding="utf-8")
+    write_events(job, [
+        {"type": "thread.started", "thread_id": "offline-thread"},
+        {"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 5}},
+    ])
+    meta_path = job / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["artifacts"] = {"prompt": str(job / "prompt.md"), "last_message": str(job / "last_message.md")}
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    return job.parent
 
 
 def test_history(client):
@@ -134,6 +178,7 @@ def test_history(client):
     assert opened["initial_tab"] == "timeline" and opened["jobs"] and snap["jobs"]
     assert opened["active_summary"]["meta"]["job_id"] == opened["selected_job_id"]
     assert snap["active_job"]["meta"]["job_id"] == snap["selected_job_id"]
+    assert snap["active_job"]["meta"]["model_source"] is None
     assert len(opened["active_summary"]["recent_events"]) <= 15
     print(f"OK empty arguments and both content formats: open={open_size} bytes, snapshot={snapshot_size} bytes")
 
@@ -170,12 +215,12 @@ def test_history(client):
     assert observed is not None, "Need a completed historical job with prompt, events and result"
     job_id, events, prompt, message = observed
     print(f"OK historical regression: completed_jobs={verified}, sessions_sample={sessions['count']}")
-    print(f"OK real artifacts: {job_id}, events={events}, prompt_chars={prompt}, last_message_chars={message}")
+    print(f"OK offline artifacts: {job_id}, events={events}, prompt_chars={prompt}, last_message_chars={message}")
 
 
 def test_resource_override(tmp):
     override = tmp / "overridden.html"
-    with client_for(CODEX_BRIDGE_STATE_DIR=tmp / "empty-state", CODEX_BRIDGE_APP_HTML=override) as client:
+    with client_for(tmp / "empty-state", CODEX_BRIDGE_APP_HTML=override) as client:
         for body, expected in ((None, "No such file"), (b" \n", "empty"), (b"a" * (HTML_LIMIT + 1), "10 MiB")):
             if body is not None:
                 override.write_bytes(body)
@@ -236,7 +281,7 @@ def test_limits_and_selection(tmp):
         {"type": "turn.completed", "usage": {"input_tokens": 37, "cached_input_tokens": 15, "output_tokens": 5}},
     ])
     (sample / "last_message.md").write_text("\n", encoding="utf-8")
-    with client_for(CODEX_BRIDGE_STATE_DIR=jobs) as client:
+    with client_for(jobs) as client:
         open_view, open_size = request_tool(client, "codex_open_monitor", {"limit": 50, "tab": "logs"}, 80000)
         assert open_view["initial_tab"] == "logs" and open_view["selected_job_id"] == "running-old"
         assert len(open_view["jobs"]) == 50 and len(open_view["active_summary"]["recent_events"]) == 15
@@ -273,11 +318,11 @@ def timeout(_signum, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(90)
-    with client_for() as client:
-        test_protocol(client)
-        test_history(client)
     with tempfile.TemporaryDirectory(prefix="codex-mcp-app-test-") as temp:
-        tmp = Path(temp)
+        tmp = Path(temp).resolve()
+        with client_for(make_history_fixture(tmp)) as client:
+            test_protocol(client)
+            test_history(client)
         test_resource_override(tmp)
         test_limits_and_selection(tmp)
     signal.alarm(0)

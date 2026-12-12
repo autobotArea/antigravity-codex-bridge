@@ -1,8 +1,36 @@
-# codex-bridge v1.1.0
+# codex-bridge v1.2.0
 
 在 Antigravity 中分析需求、编写任务规格并验收，在本机用 Codex 执行。codex-bridge 通过标准输入输出提供 MCP 服务，使用 Python 标准库，安装和运行均无需 `pip`。派单后立即返回 `job_id`，Codex CLI 在后台执行，Antigravity 可继续对话、查询任务状态或打开侧边栏监控。
 
 Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对同一 `session_id` 的并发派单。该保护覆盖 Bridge 能看到的任务。使用 Codex Desktop 或命令行操作同一会话或目录时，也要安排好写入顺序。Git 项目可在派单时设置 `worktree=true`，让支持该参数的 Codex CLI 在独立工作树执行。
+
+## 版本迭代说明（v1.2.0）
+
+重载 MCP 后，检查 `initialize` 响应中的 `serverInfo.version`，应为 `1.2.0`。安装脚本的完成提示和监控前端的版本号仍为 `1.1.0`。
+
+### 先选最新一代，再按任务选模型
+
+默认每次派单都读取 `$CODEX_HOME/models_cache.json`。自动选型只考虑公开列出、支持 API 且没有升级替代项的模型。Bridge 按主版本号和次版本号比较代际，在最新一代内优先匹配任务所需的系列。同系列有多个候选时，取 `priority` 数字最小的一个。首选系列缺席时，只在同代按 `priority` 选择。
+
+| 缓存中的可用模型示例 | 编码 `coding` | 设计、验证、审查 |
+| --- | --- | --- |
+| 6.2 有两个系列，6.3 只有 `astra` | `gpt-6.3-astra` | `gpt-6.3-astra` |
+| 6.3 同时有 `sol` 和 `astra` | `gpt-6.3-sol` | `gpt-6.3-astra` |
+| 随后新增 6.4 的 `astra` | `gpt-6.4-astra` | `gpt-6.4-astra` |
+
+- `task_type` 可以指定 `coding`、`design`、`verification` 或 `review`。默认 `auto` 将只读任务归为验证，遇到「架构设计」「根因」「验收」等提示词时优先选 `astra`，其余任务按编码处理。`codex_review` 固定按审查派单。
+- 传入具体的 `model` 名称可以指定模型。传入 `"latest"` 或 `"auto"` 可为这一单启用动态选型。所有公开模型都缺少可解析版本时，按 `priority` 选择。缓存缺失、损坏或没有可用模型时，省略 `-m`，由 Codex 决定。
+- 缓存默认有效期为 6 小时，按 `fetched_at` 计时，时间缺失或无效时用文件修改时间。动态策略启动时会预热，每次派单也会检查缓存。缓存缺失、损坏或过期时，后台运行 `codex debug models`。当前任务使用已读到的内容，后续任务读取刷新结果。每个服务进程同时最多刷新一次，两次尝试至少间隔 300 秒，单次超时 15 秒。刷新失败不影响派单。
+
+### 推理强度与会话续做
+
+`codex_submit`、`codex_fork`、`codex_review` 默认在 `exec` 前传入全局参数 `-c model_reasoning_effort="high"`。常规任务无需传参。复杂根因分析或跨模块攻坚可指定 `reasoning_effort="xhigh"`。传入 `reasoning_effort="config"` 或空字符串时省略 `-c`。
+
+Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，包括 `"max"` 等显式值。若模型不支持，则改用 `default_reasoning_level`。没有默认强度时省略 `-c`。无法查到模型或支持列表时，按请求值传递。
+
+`codex_resume` 默认沿用原会话，两项参数分别控制。只传 `model="latest"` 时重新选型并保留原推理强度，只传 `reasoning_effort="xhigh"` 时保留原模型。单独指定 `task_type` 不会切换模型。
+
+派单返回值、`meta.json`、`codex_job_status`、`codex_job_result` 和监控详情的 `meta` 均包含 `model`、`model_source`、`task_type`、`reasoning_effort`、`reasoning_effort_source`、`models_cache_fetched_at`。模型和强度记录 Bridge 实际传入的值。若来源为 `session_inherited`，对应值为 `null`。更多版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装条件
 
@@ -99,7 +127,10 @@ Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对
 | 变量 | 作用与默认值 |
 | --- | --- |
 | `CODEX_BIN` | Codex 可执行文件或代理包装脚本的路径。省略时服务先从 `PATH` 查找 `codex`，随后使用 `~/.local/bin/codex`。 |
-| `CODEX_HOME` | Codex 本地配置和会话数据目录，默认 `~/.codex`。会话列表优先尝试 `state_5.sqlite`，并按需回退到 `session_index.jsonl`。 |
+| `CODEX_HOME` | Codex 本地配置、模型缓存和会话数据目录，默认 `~/.codex`。会话列表优先尝试 `state_5.sqlite`，并按需回退到 `session_index.jsonl`。 |
+| `CODEX_BRIDGE_MODEL_STRATEGY` | 默认 `latest`，`auto` 等效。`config` 省略 `-m`，其他非空值用作固定模型名。显式 `model` 优先。 |
+| `CODEX_BRIDGE_DEFAULT_REASONING_EFFORT` | 默认 `high`。设为 `config` 或空字符串时省略推理强度参数。单次任务可用 `reasoning_effort` 覆盖。 |
+| `CODEX_BRIDGE_MODEL_CACHE_TTL_SEC` | 缓存有效期，以秒为单位。默认 `21600`，非法值和负数回退到默认值。`0` 关闭后台刷新，派单仍读取本地缓存。 |
 | `CODEX_BRIDGE_STATE_DIR` | Bridge 任务状态、提示词、事件与结果目录，默认 `~/.local/share/codex-bridge-mcp/jobs`。 |
 | `CODEX_BRIDGE_APP_HTML` | 监控 HTML 资源路径，默认读取 `server.py` 同目录的 `monitor.html`。自定义资源须为 UTF-8，大小上限为 10 MiB。 |
 
@@ -110,10 +141,10 @@ Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对
 | 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
 | `codex_list_sessions` | 查询本机 Codex 会话，定位续做或分叉目标 | `query`、`cwd`、`pinned_only`、`include_archived`、`limit` |
-| `codex_submit` | 发起新任务并返回 `job_id` 与 `job_dir` | **`prompt`**、**`cwd`**、`sandbox`、`worktree`、`model`、`profile`、`images`、`add_dirs`、`ephemeral` |
-| `codex_resume` | 继续历史会话。省略 `cwd` 时尝试从会话数据库解析 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model` |
-| `codex_fork` | 从历史会话分叉，沿用已有上下文开展独立任务 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model` |
-| `codex_review` | 异步执行只读代码审查 | **`cwd`**、`base`、`commit`、`uncommitted`（默认 `true`）、`prompt`、`model` |
+| `codex_submit` | 发起新任务并返回 `job_id` 与 `job_dir` | **`prompt`**、**`cwd`**、`sandbox`、`worktree`、`model`、`task_type`、`reasoning_effort`、`profile`、`images`、`add_dirs`、`ephemeral`、`skip_git_repo_check`、`allow_concurrent_cwd` |
+| `codex_resume` | 继续历史会话。省略 `cwd` 时尝试从会话数据库解析 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model`、`task_type`、`reasoning_effort`、`images`、`skip_git_repo_check`、`allow_concurrent_cwd` |
+| `codex_fork` | 从历史会话分叉，沿用已有上下文开展独立任务 | **`session_id`**、**`prompt`**、`cwd`、`sandbox`、`worktree`、`model`、`task_type`、`reasoning_effort`、`images`、`skip_git_repo_check`、`allow_concurrent_cwd` |
+| `codex_review` | 异步执行只读代码审查 | **`cwd`**、`base`、`commit`、`uncommitted`（默认 `true`）、`prompt`、`model`、`reasoning_effort` |
 | `codex_job_status` | 查询状态、耗时、会话 ID、最近事件和 stderr 尾部 | **`job_id`**、`tail_events` |
 | `codex_job_result` | 读取结果、最终消息、用量、产物路径和 Git 摘要 | **`job_id`**、`include_git_diff`（默认 `true`） |
 | `codex_job_cancel` | 终止运行中的任务进程组并标记取消 | **`job_id`** |
@@ -121,7 +152,7 @@ Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对
 | `codex_open_monitor` | 打开或更新 Antigravity 的「Codex 监控」MCP App | `job_id`、`limit`、`tab`（`timeline`、`prompt`、`result`、`diff`、`logs`） |
 | `codex_monitor_snapshot` | 供 MCP App 读取队列和当前任务详情 | `job_id`、`limit`、`status`、`tail_events`、`include_git_diff` |
 
-`codex_submit`、`codex_resume` 与 `codex_fork` 默认使用 `workspace-write`。纯分析可设 `sandbox="read-only"`。三个工具还支持 `skip_git_repo_check` 和 `allow_concurrent_cwd`，后者应只用于明确了解写入范围且任务彼此独立的情况。`codex_review` 选定审查范围时按 `base`、`commit`、`uncommitted` 的顺序取第一个生效值。只传自定义审查提示且不指定 Git 范围时，设 `uncommitted=false`。
+`codex_submit`、`codex_resume` 与 `codex_fork` 默认使用 `workspace-write`。纯分析可设 `sandbox="read-only"`。只有在写入范围明确、任务彼此独立时才设置 `allow_concurrent_cwd=true`。`codex_review` 选定审查范围时按 `base`、`commit`、`uncommitted` 的顺序取第一个生效值。只传自定义审查提示且不指定 Git 范围时，设 `uncommitted=false`。
 
 ## 双轨工作流
 
@@ -143,7 +174,7 @@ Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对
 
 ## 「Codex 监控」面板
 
-v1.1.0 随包提供预构建的 MCP App。Antigravity 可通过 `codex_open_monitor` 在侧边栏打开「Codex 监控」，也可通过支持的全局入口打开。指定 `job_id` 定位到某个任务，指定 `tab="logs"` 可直接查看日志。面板可筛选任务状态、切换任务和手动刷新，运行中的任务会定时刷新。
+发行包提供预构建的 MCP App。Antigravity 可通过 `codex_open_monitor` 在侧边栏打开「Codex 监控」，也可通过支持的全局入口打开。指定 `job_id` 定位到某个任务，指定 `tab="logs"` 可直接查看日志。面板可筛选任务状态、切换任务和手动刷新，运行中的任务会定时刷新。
 
 | 视图 | 内容 |
 | --- | --- |
@@ -157,48 +188,16 @@ v1.1.0 随包提供预构建的 MCP App。Antigravity 可通过 `codex_open_moni
 
 ## 离线自检
 
-在发行包的 `mcp-server/` 或已安装的 `~/.local/share/codex-bridge-mcp/` 目录执行。Server 测试用模拟 CLI 覆盖派单、续做、分叉、并发保护和取消。原版监控测试需要状态目录中至少一条已完成且有提示词、事件与结果的任务。若本机已有这类任务，直接执行下面的命令。使用自定义任务目录时，请先设置 `CODEX_BRIDGE_STATE_DIR`。
+在发行包的 `mcp-server/` 或已安装的 `~/.local/share/codex-bridge-mcp/` 目录执行以下命令。两个脚本都应返回退出码 0。
 
 ```bash
 python3 test_server.py && python3 test_mcp_app.py
 ```
 
-空环境可运行以下命令，在临时目录生成模拟任务记录和会话索引，再执行同样的两项测试。临时目录会在结束时清理。
+测试在临时目录创建模拟 CLI、模型缓存、会话索引和任务记录，结束后自动清理。无需登录或预先生成任务，也不会刷新真实模型缓存或改写历史任务。
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
-import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
-from test_server import MOCK_CODEX_SCRIPT, McpClient, wait_for_terminal
-
-with tempfile.TemporaryDirectory(prefix="codex-bridge-smoke-") as temp:
-    root = Path(temp).resolve()
-    codex_home = root / "codex-home"
-    codex_home.mkdir()
-    session = {"id": "offline-thread", "thread_name": "Offline smoke test"}
-    (codex_home / "session_index.jsonl").write_text(json.dumps(session) + "\n", encoding="utf-8")
-    env = dict(os.environ, CODEX_BRIDGE_STATE_DIR=str(root / "jobs"),
-               CODEX_HOME=str(codex_home))
-    mock = root / "mock-codex"
-    mock.write_text(MOCK_CODEX_SCRIPT, encoding="utf-8")
-    mock.chmod(0o700)
-    client = McpClient(dict(env, CODEX_BIN=str(mock), MOCK_CODEX_LOG_DIR=str(root / "logs")))
-    try:
-        client.request("initialize", {"protocolVersion": "2024-11-05"})
-        client.notify("notifications/initialized")
-        failed, job = client.call_tool("codex_submit", {"cwd": str(root), "prompt": "Offline smoke test"})
-        assert not failed, job
-        assert wait_for_terminal(client, job["job_id"])["status"] == "completed"
-    finally:
-        client.close()
-    subprocess.run(["bash", "-c", "python3 test_server.py && python3 test_mcp_app.py"],
-                   env=env, check=True)
-PY
-```
+- `test_server.py` 检查同代路由、参数与元数据、续做保护、后台刷新和并发控制。刷新测试会暂停模拟 CLI，确认当前任务可以先完成，再检查下一单是否切换到新模型。
+- `test_mcp_app.py` 检查 11 个工具、监控资源、历史任务兼容性、筛选、截断及 Git 差异。若同目录存在 `server.py.bak-20261203`，还会比对 9 个原工具的必填项与原属性。
 
 ## 代理、升级与常见问题
 
@@ -216,7 +215,7 @@ PY
 - **工具能返回数据，侧边栏没有面板。** 检查 Antigravity 是否支持 MCP Apps，确认 `monitor.html` 存在，以及 `CODEX_BRIDGE_APP_HTML` 指向有效的 UTF-8 HTML。也可用 `codex_job_status` 和 `codex_job_result` 查看进度和结果。
 - **续做找不到会话或提示占用。** 检查 `CODEX_HOME` 与目标 `session_id`，必要时显式给出 `cwd`。如有同一会话或同目录的运行中任务，等待结束或先取消。新建任务需并行改动时，可在支持的 Git 仓库里选择 `worktree=true`。
 - **写门禁没有生效。** 确认 `hooks.json` 包含 `codex-bridge-write-gate`，并检查 `node` 是否在 Antigravity 的 Hook 环境 `PATH` 中。终端通过版本管理器找到的 `node` 路径可能需要另行配置给应用。修改后重启 Antigravity。
-- **升级。** 用新发行包重新执行安装命令。现有 `jobs/` 会保留。安装会重建 `mcpServers.codex-bridge` 节点，如配置过代理包装、独立状态目录或自定义 HTML，请从带时间戳的 `.bak` 中取回对应字段。重载 Antigravity 后再派单。
+- **升级。** 用新发行包重新执行安装命令。现有 `jobs/` 会保留。安装会重建 `mcpServers.codex-bridge` 节点，如配置过模型策略、推理强度、缓存有效期、代理包装、独立状态目录或自定义 HTML，请从带时间戳的 `.bak` 中取回对应字段。重载 Antigravity 后再派单。
 
 ## 卸载
 

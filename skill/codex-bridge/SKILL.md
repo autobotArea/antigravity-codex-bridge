@@ -39,6 +39,13 @@ Before calling Codex, inspect the relevant files read-only and align with the us
 4. **Read-Only Code Review (`codex_review`)**:
    - Use to have Codex review `--uncommitted`, `--base`, or `--commit` changes in `read-only` sandbox.
 
+### Model and reasoning choices (v1.2.0)
+
+- Leave `task_type="auto"` on submit, fork, or resume when the intent is clear. Set `coding` for implementation, `design` for architecture and root cause analysis, `verification` for acceptance checks, or `review` for a review prompt. The dedicated `codex_review` tool already selects review mode and does not take `task_type`.
+- Omit `model` for automatic routing on new jobs. Coding prefers `sol` and the other task types prefer `astra` within the newest available generation. Use a specific model only when the task calls for it.
+- Keep the default `high` reasoning effort on submit, fork, and review. Reserve `reasoning_effort="xhigh"` for complex root cause investigations or difficult changes spanning multiple modules. Check `reasoning_effort_source` in the receipt for a fallback to the model default.
+- On `codex_resume`, omit both `model` and `reasoning_effort` to preserve the session. Override them independently. Use `model="latest"` to reselect a model based on `task_type`. Setting `task_type` alone keeps the original model.
+
 ## 3. Shared Workspace Safety Rules
 
 - **Strict Turn-Taking on Same `cwd`**: While a writable `codex-bridge` job (`sandbox != "read-only"` and `worktree == false`) is `running`, Antigravity **MUST NOT** edit files or run mutating git commands in that same `cwd`. Read-only inspection is fine.
