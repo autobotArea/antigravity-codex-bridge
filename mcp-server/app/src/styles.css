@@ -90,6 +90,19 @@ code, pre { font-family: var(--mono); }
 .job-heading { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
 .job-heading h2 { font-size: var(--font-heading-md-size, 19px); line-height: 1.35; overflow-wrap: anywhere; }
 .job-id { display: block; margin-top: 4px; color: var(--muted); font-size: var(--font-text-xs-size, 11px); overflow-wrap: anywhere; }
+.job-runtime { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.runtime-pill {
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--font-text-xs-size, 11px);
+  overflow-wrap: anywhere;
+}
+.runtime-pill code, .runtime-pill strong { color: var(--ink); font-weight: var(--font-weight-semibold, 600); }
+.queue-runtime { color: var(--accent); font-size: var(--font-text-xs-size, 11px); }
 .badge { flex: none; padding: 2px 6px; border: 1px solid currentColor; border-radius: var(--radius); font-size: var(--font-text-xs-size, 11px); color: var(--muted); white-space: nowrap; }
 [data-status="running"] { --status-color: var(--accent); }
 [data-status="completed"] { --status-color: var(--good); }

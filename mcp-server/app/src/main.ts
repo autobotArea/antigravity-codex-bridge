@@ -5,7 +5,10 @@ const tabs = ["timeline", "prompt", "result", "diff", "logs"] as const;
 type Tab = (typeof tabs)[number];
 type Artifact = "prompt" | "last_message" | "events" | "stderr" | "job_dir";
 type ToolOutput = { isError?: boolean; structuredContent?: unknown; content?: { type: string; text?: string }[] };
-type Job = {
+type RuntimeInfo = {
+  model?: string | null; reasoning_effort?: string | null; task_type?: string | null;
+};
+type Job = RuntimeInfo & {
   job_id: string; status: string; mode: string; created_at: string; cwd_name: string;
   prompt_title: string; prompt_preview: string; event_count: number; elapsed_seconds: number;
 };
@@ -20,7 +23,10 @@ type Git = {
   diff_stat_truncated?: boolean; error?: string;
 };
 type ActiveJob = {
-  meta: { job_id: string; status: string; mode: string; sandbox: string; cwd: string; codex_session_id?: string; exit_code?: number | null };
+  meta: RuntimeInfo & {
+    job_id: string; status: string; mode: string; sandbox: string; cwd: string; codex_session_id?: string; exit_code?: number | null;
+    model_source?: string | null; reasoning_effort_source?: string | null; models_cache_fetched_at?: string | null;
+  };
   elapsed_seconds: number; event_count: number; usage?: Record<string, number> | null;
   artifacts: Partial<Record<Artifact, string>>;
   events: MonitorEvent[]; prompt: string; last_message: string; stderr_tail?: string; git?: Git | null;
@@ -44,12 +50,24 @@ const ui = {
   dismiss: element<HTMLButtonElement>("dismiss-cancel"), filter: element<HTMLSelectElement>("status-filter"),
   select: element<HTMLSelectElement>("job-select"), queue: element("job-list"), count: element("queue-count"),
   header: element("job-header"), title: element("job-title"), status: element("job-status"), id: element("job-id"),
+  runtime: element("job-runtime"),
   tabs: element("tabs"), panel: element("tabpanel"), toast: element("toast"),
   manual: element<HTMLDialogElement>("manual-copy"), copyText: element<HTMLTextAreaElement>("copy-text"),
 };
-const app = new App({ name: "Codex 监控", version: "1.1.0" }, {}, { autoResize: false });
+const app = new App({ name: "Codex 监控", version: "1.2.0" }, {}, { autoResize: false });
 const hostStyles = { applyDocumentTheme, applyHostStyleVariables };
 const statusNames: Record<string, string> = { running: "运行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+const effortNames: Record<string, string> = {
+  low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大", ultra: "Ultra", persistent: "持久",
+};
+const taskTypeNames: Record<string, string> = { coding: "开发", design: "设计", verification: "验证", review: "审查" };
+const sourceNames: Record<string, string> = {
+  explicit: "显式指定", models_cache_latest_gen_sol: "最新一代 Sol", models_cache_latest_gen_astra: "最新一代 Astra",
+  models_cache_latest_gen_fallback: "同代备选模型", models_cache_priority_fallback: "按缓存优先级选择",
+  env_override: "环境变量指定", codex_config: "Codex 配置", codex_config_fallback: "回退到 Codex 配置",
+  session_inherited: "继承原会话", session_db: "会话数据库", default_high: "默认高强度",
+  env_default: "环境变量默认值", model_default_fallback: "回退到模型默认值",
+};
 const eventNames: Record<string, string> = {
   "thread.started": "会话启动", "turn.started": "开始执行", "turn.completed": "执行完成", "turn.failed": "执行失败",
   agent_message: "Agent 消息", assistant_message: "Agent 消息", command_execution: "命令执行", file_change: "文件变更",
@@ -106,6 +124,21 @@ function applyContext(ctx?: McpUiHostContext) {
   renderPanel();
 }
 
+function effortSuffix(effort: string): string {
+  return Object.hasOwn(effortNames, effort) ? `（${effortNames[effort]}）` : "";
+}
+
+function taskLabel(type?: string | null): string {
+  return type && Object.hasOwn(taskTypeNames, type) ? taskTypeNames[type] : type || "";
+}
+
+function runtimeValue(value?: string | null, source?: string | null, suffix = ""): string {
+  const label = value ? `<code>${html(value)}</code>${html(suffix)}` : "默认配置";
+  if (!source) return label;
+  const origin = Object.hasOwn(sourceNames, source) ? sourceNames[source] : source;
+  return `${label} <span class="subtle">· ${html(origin)}</span>`;
+}
+
 function renderControls() {
   const job = jobs.find((item) => item.job_id === jobId);
   const meta = active?.meta;
@@ -123,14 +156,28 @@ function renderControls() {
   ui.header.hidden = !jobId;
   ui.title.textContent = job?.prompt_title || "Codex 任务";
   ui.id.textContent = jobId ?? "";
+  const { model, reasoning_effort: effort, task_type: type } = meta ?? job ?? {};
+  ui.runtime.hidden = !model && !effort && !type;
+  ui.runtime.innerHTML = [
+    model && `<span class="runtime-pill">模型 ${runtimeValue(model)}</span>`,
+    effort && `<span class="runtime-pill">推理 ${runtimeValue(effort, null, effortSuffix(effort))}</span>`,
+    type && `<span class="runtime-pill">类型 <strong>${html(taskLabel(type))}</strong></span>`,
+  ].filter(Boolean).join("");
   ui.status.textContent = statusLabel(meta?.status ?? job?.status);
   ui.status.dataset.status = meta?.status ?? job?.status ?? "";
 }
 
 function renderQueue() {
-  const options = jobs.map((job) => `<option value="${html(job.job_id)}">${html(statusLabel(job.status))} · ${html(job.prompt_title)}</option>`).join("");
-  const list = jobs.map((job) => `<button type="button" data-job="${html(job.job_id)}" aria-current="${job.job_id === jobId}" title="${html(job.prompt_preview || job.prompt_title)}">
+  const rows = jobs.map((job) => ({
+    job, runtime: [job.model, job.reasoning_effort, taskLabel(job.task_type)].filter(Boolean).join(" · "),
+  }));
+  const options = rows.map(({ job, runtime }) => {
+    const label = [statusLabel(job.status), job.prompt_title, runtime].filter(Boolean).join(" · ");
+    return `<option value="${html(job.job_id)}">${html(label)}</option>`;
+  }).join("");
+  const list = rows.map(({ job, runtime }) => `<button type="button" data-job="${html(job.job_id)}" aria-current="${job.job_id === jobId}" title="${html(job.prompt_preview || job.prompt_title)}">
     <strong>${html(job.prompt_title)}</strong>
+    ${runtime ? `<small><code class="queue-runtime">${html(runtime)}</code></small>` : ""}
     <small><span class="queue-status" data-status="${html(job.status)}">${html(statusLabel(job.status))}</span>${job.cwd_name ? ` · ${html(job.cwd_name)}` : ""} · ${html(duration(job.elapsed_seconds))}</small>
   </button>`).join("");
   const focus = (document.activeElement as HTMLElement | null)?.dataset.job;
@@ -180,6 +227,9 @@ function timeline(view: ActiveJob): string {
   const displayed = reverse ? [...events].reverse() : events;
   return `<section class="section">
     <dl class="metadata">${metadata("模式", html(meta.mode))}${metadata("沙盒", html(meta.sandbox))}
+    ${metadata("模型", runtimeValue(meta.model, meta.model_source))}
+    ${metadata("推理强度", runtimeValue(meta.reasoning_effort, meta.reasoning_effort_source, effortSuffix(meta.reasoning_effort || "")))}
+    ${metadata("任务类型", html(taskLabel(meta.task_type)))}
     ${metadata("目录", meta.cwd ? `<code class="workspace-path" title="${html(meta.cwd)}">${html(meta.cwd)}</code>` : "")}
     ${metadata("耗时", '<span id="elapsed"></span>')}
     ${metadata("事件", number.format(view.event_count))}${metadata("会话 ID", sessionButton(meta.codex_session_id))}</dl>
@@ -455,6 +505,7 @@ function reviewSummary(view: ActiveJob): string {
   const title = jobs.find((job) => job.job_id === view.meta.job_id)?.prompt_title ?? "Codex 任务";
   const { meta, artifacts } = view;
   return [`${title}（${meta.job_id}）`, `状态：${statusLabel(meta.status)}`, meta.cwd && `工作目录：${meta.cwd}`,
+    `模型：${meta.model || "默认配置"}`, `推理强度：${meta.reasoning_effort || "默认配置"}${effortSuffix(meta.reasoning_effort || "")}`,
     meta.codex_session_id && `会话 ID：${meta.codex_session_id}`, artifacts.prompt && `提示词：${artifacts.prompt}`,
     artifacts.last_message && `结果文件：${artifacts.last_message}`, view.last_message && `执行结果摘要\n${view.last_message.slice(0, 1200)}`,
   ].filter(Boolean).join("\n");

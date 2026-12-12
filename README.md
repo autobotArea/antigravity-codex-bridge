@@ -6,7 +6,9 @@ Bridge 默认拦截同一 `cwd` 的并发可写任务，并在续做时拦截对
 
 ## 版本迭代说明（v1.2.0）
 
-重载 MCP 后，检查 `initialize` 响应中的 `serverInfo.version`，应为 `1.2.0`。安装脚本的完成提示和监控前端的版本号仍为 `1.1.0`。
+服务端和「Codex 监控」均已升级到 `1.2.0`。重载 MCP 后，检查 `initialize` 响应中的 `serverInfo.version`，应为 `1.2.0`。安装脚本的完成提示仍为 `1.1.0`。
+
+在[监控面板](#codex-监控面板)中，队列和任务标题下方会显示模型、推理强度和已记录的任务类型。历史任务或 `codex_resume` 缺少模型或强度时，面板会尝试从本地会话库补全。
 
 ### 先选最新一代，再按任务选模型
 
@@ -30,7 +32,7 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 
 `codex_resume` 默认沿用原会话，两项参数分别控制。只传 `model="latest"` 时重新选型并保留原推理强度，只传 `reasoning_effort="xhigh"` 时保留原模型。单独指定 `task_type` 不会切换模型。
 
-派单返回值、`meta.json`、`codex_job_status`、`codex_job_result` 和监控详情的 `meta` 均包含 `model`、`model_source`、`task_type`、`reasoning_effort`、`reasoning_effort_source`、`models_cache_fetched_at`。模型和强度记录 Bridge 实际传入的值。若来源为 `session_inherited`，对应值为 `null`。更多版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+派单返回值、`meta.json`、`codex_job_status` 和 `codex_job_result` 均包含 `model`、`model_source`、`task_type`、`reasoning_effort`、`reasoning_effort_source`、`models_cache_fetched_at`。模型和强度记录 Bridge 实际传入的值。若来源为 `session_inherited`，这些记录中的对应值为 `null`。监控详情的 `meta` 可同时显示继承来源和从会话库查到的值。更多版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装条件
 
@@ -178,13 +180,19 @@ Bridge 会对照所选模型的 `supported_reasoning_levels` 检查请求值，�
 
 | 视图 | 内容 |
 | --- | --- |
-| Timeline | 最近的 Codex 事件，包括会话启动和执行轨迹 |
+| Timeline | 模型和推理强度及各自来源、任务类型（如有）、最近的会话启动和执行事件 |
 | Prompt | 派单提示词和 `prompt.md` 路径 |
 | Result | 最终消息、任务状态、用量及结果文件路径 |
 | Diff | 任务目录的 Git 状态及差异，过长内容在界面中截断 |
 | Logs | stderr 尾部、事件日志和任务产物路径 |
 
-自定义界面时，修改 `mcp-server/app/src/`，用 Node.js 24 或更高版本在 `mcp-server/app` 下运行 `npm ci` 与 `npm run build`。构建生成上一层的 `monitor.html`。将新文件安装到 Server 同目录，或通过 `CODEX_BRIDGE_APP_HTML` 指向构建产物，再重载 Antigravity。
+切换标签页时，标题下方始终保留已知信息，例如「模型 `gpt-6.3-astra`」「推理 `high`（高）」「类型 验证」。窄屏可在任务下拉列表中查看简写。复核请求和附加摘要也会带上模型与推理强度。
+
+`codex_open_monitor` 和 `codex_monitor_snapshot` 的 `jobs[]` 仅返回非空的 `model`、`reasoning_effort`、`task_type`。监控优先使用任务记录，缺少模型或强度时按会话 ID 只读查询 `$CODEX_HOME/state_5.sqlite` 的 `threads` 表。续做任务可用 `target_session_id` 查询。补全只影响显示，不回写任务文件。已有来源（如 `session_inherited`）会保留，原先没有来源的补全项标记为 `session_db`。
+
+同一会话切换过模型或强度时，补全值反映会话库当前记录，可能与历史执行时不同。查不到值时，「实时进度」显示「默认配置」。三项均未知时，标题下方隐藏这组信息。
+
+自定义界面时，修改 `mcp-server/app/src/`，在仓库外的构建目录准备 `app/` 源码和依赖。使用 Node.js 24 或更高版本，在已有依赖的 `app/` 下运行 `node build.mjs` 即可离线生成上一层的 `monitor.html`。将新文件安装到 Server 同目录，或通过 `CODEX_BRIDGE_APP_HTML` 指向构建产物，再重载 Antigravity。
 
 ## 离线自检
 
@@ -197,7 +205,7 @@ python3 test_server.py && python3 test_mcp_app.py
 测试在临时目录创建模拟 CLI、模型缓存、会话索引和任务记录，结束后自动清理。无需登录或预先生成任务，也不会刷新真实模型缓存或改写历史任务。
 
 - `test_server.py` 检查同代路由、参数与元数据、续做保护、后台刷新和并发控制。刷新测试会暂停模拟 CLI，确认当前任务可以先完成，再检查下一单是否切换到新模型。
-- `test_mcp_app.py` 检查 11 个工具、监控资源、历史任务兼容性、筛选、截断及 Git 差异。若同目录存在 `server.py.bak-20261203`，还会比对 9 个原工具的必填项与原属性。
+- `test_mcp_app.py` 检查 11 个工具、监控资源、历史与续做任务的会话库补全、筛选、截断及 Git 差异。50 条任务压测覆盖有无运行信息两种情况，打开响应须小于 80,000 字节，快照须小于 650,000 字节。若同目录存在 `server.py.bak-20261203`，还会比对 9 个原工具的必填项与原属性。
 
 ## 代理、升级与常见问题
 

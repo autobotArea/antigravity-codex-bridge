@@ -544,6 +544,28 @@ def get_codex_sqlite_ro() -> Optional[sqlite3.Connection]:
     return sqlite3.connect(uri, uri=True, timeout=2.0)
 
 
+def lookup_sessions_runtime_info(
+    session_ids: List[str],
+) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
+    ids = list(dict.fromkeys(sid for sid in session_ids if isinstance(sid, str) and sid.strip()))
+    if not ids:
+        return {}
+    conn = None
+    try:
+        conn = get_codex_sqlite_ro()
+        if conn is None:
+            return {}
+        conn.row_factory = sqlite3.Row
+        placeholders = ", ".join("?" for _ in ids)
+        rows = conn.execute(f"SELECT id, model, reasoning_effort FROM threads WHERE id IN ({placeholders})", ids)
+        return {str(row["id"]): (row["model"] or None, row["reasoning_effort"] or None) for row in rows}
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def lookup_session_cwd(session_id: str) -> Optional[str]:
     try:
         conn = get_codex_sqlite_ro()
@@ -1437,7 +1459,15 @@ def monitor_elapsed(meta: Dict[str, Any]) -> float:
     return round(max(0.0, end - float(meta.get("created_ts") or end)), 2)
 
 
-def monitor_job_summary(meta: Dict[str, Any]) -> Dict[str, Any]:
+def monitor_runtime_session_id(meta: Dict[str, Any]) -> str:
+    if meta.get("model") and meta.get("reasoning_effort"):
+        return ""
+    return monitor_text(meta.get("codex_session_id") or meta.get("target_session_id"), 160)
+
+
+def monitor_job_summary(
+    meta: Dict[str, Any], session_info: Optional[Tuple[Optional[str], Optional[str]]] = None,
+) -> Dict[str, Any]:
     job_id = meta["job_id"]
     job_dir = job_dir_for(job_id)
     title, preview = read_prompt_title_and_preview(job_dir)
@@ -1446,12 +1476,22 @@ def monitor_job_summary(meta: Dict[str, Any]) -> Dict[str, Any]:
             event_count = sum(bool(line.strip()) for line in stream)
     except OSError:
         event_count = 0
-    return {
+    summary = {
         "job_id": job_id, "status": monitor_text(meta.get("status"), 40),
         "mode": monitor_text(meta.get("mode"), 40), "created_at": monitor_text(meta.get("created_at"), 48),
         "elapsed_seconds": monitor_elapsed(meta), "cwd_name": Path(meta.get("cwd") or "").name[:180],
         "prompt_title": title, "prompt_preview": preview, "event_count": event_count,
     }
+    model = monitor_text(meta.get("model") or (session_info[0] if session_info else None), 120)
+    reasoning_effort = monitor_text(meta.get("reasoning_effort") or (session_info[1] if session_info else None), 40)
+    task_type = monitor_text(meta.get("task_type"), 40)
+    if model:
+        summary["model"] = model
+    if reasoning_effort:
+        summary["reasoning_effort"] = reasoning_effort
+    if task_type:
+        summary["task_type"] = task_type
+    return summary
 
 
 def build_monitor_job_list(limit: int = 30, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1463,7 +1503,9 @@ def build_monitor_job_list(limit: int = 30, status_filter: Optional[str] = None)
         running = next((m for m in metas[limit:] if m.get("status") == "running"), None)
         if running:
             visible[-1] = running
-    return [monitor_job_summary(meta) for meta in visible]
+    session_ids = [monitor_runtime_session_id(meta) for meta in visible]
+    runtime = lookup_sessions_runtime_info(session_ids)
+    return [monitor_job_summary(meta, runtime.get(sid)) for meta, sid in zip(visible, session_ids)]
 
 
 def resolve_selected_job_id(requested_job_id: Optional[str], jobs: List[Dict[str, Any]]) -> Optional[str]:
@@ -1481,7 +1523,9 @@ def monitor_selection(args: Dict[str, Any], limit: int, status: str) -> Tuple[Li
         meta = reconcile_job_meta(job_dir_for(requested))
         if meta and meta.get("job_id") == requested and status in ("all", meta.get("status")):
             if not any(job["job_id"] == requested for job in jobs):
-                jobs = [*jobs[: limit - 1], monitor_job_summary(meta)]
+                sid = monitor_runtime_session_id(meta)
+                info = lookup_sessions_runtime_info([sid]).get(sid) if sid else None
+                jobs = [*jobs[: limit - 1], monitor_job_summary(meta, info)]
                 jobs.sort(key=lambda job: job["created_at"], reverse=True)
             return jobs, meta
     job_id = resolve_selected_job_id(requested, jobs)
@@ -1493,6 +1537,15 @@ def monitor_metadata(meta: Dict[str, Any], parsed: Dict[str, Any]) -> Dict[str, 
               "finished_at": 48, "codex_session_id": 160, "profile": 120, "target_session_id": 160, **ROUTING_FIELDS}
     compact: Dict[str, Any] = {key: monitor_text(meta.get(key), limit) or None for key, limit in fields.items()}
     compact["codex_session_id"] = compact["codex_session_id"] or parsed["session_id"]
+    sid = monitor_runtime_session_id(compact)
+    if sid:
+        info = lookup_sessions_runtime_info([sid]).get(sid)
+        if info:
+            for key, value in zip(("model", "reasoning_effort"), info):
+                if not compact[key] and (text := monitor_text(value, ROUTING_FIELDS[key])):
+                    compact[key] = text
+                    if compact[f"{key}_source"] is None:
+                        compact[f"{key}_source"] = "session_db"
     for key in ("exit_code", "pid", "worktree"):
         value = meta.get(key)
         compact[key] = value if type(value) in (int, bool) and -(2**31) <= value < 2**31 else None
@@ -1567,6 +1620,12 @@ def fit_monitor_result(result: Dict[str, Any], active_key: str, budget: int) -> 
                     event[key] = event[key][: 300 // divisor]
             if "changes" in event:
                 event["changes"] = event["changes"][: max(1, 10 // divisor)]
+                # Keep runtime fields and recent events when long paths dominate the opening preview.
+                if active_key == "active_summary" and divisor >= 32:
+                    for change in event["changes"]:
+                        path = change["path"]
+                        if len(path) > 96:
+                            change["path"] = path[:32] + "…" + path[-63:]
         if divisor >= 4 and len(events) > 15:
             del events[: len(events) // 2]
     if len(json.dumps(tool_success_result(result), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= budget:

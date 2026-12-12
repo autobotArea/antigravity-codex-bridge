@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import tempfile
 
@@ -99,6 +100,7 @@ def test_protocol(client):
     html = content["text"].encode("utf-8")
     assert 5000 < len(html) < HTML_LIMIT and html == (ROOT / "monitor.html").read_bytes()
     assert b"applyHostStyleVariables" in html and b"applyDocumentTheme" in html
+    assert b'id="job-runtime"' in html and 'name:"Codex 监控",version:"1.2.0"' in content["text"]
     parser = InlineHTML()
     parser.feed(content["text"])
     assert (parser.scripts, parser.styles) == (1, 1)
@@ -179,6 +181,8 @@ def test_history(client):
     assert opened["active_summary"]["meta"]["job_id"] == opened["selected_job_id"]
     assert snap["active_job"]["meta"]["job_id"] == snap["selected_job_id"]
     assert snap["active_job"]["meta"]["model_source"] is None
+    for data in (opened, snap):
+        assert {"model", "reasoning_effort", "task_type"}.isdisjoint(data["jobs"][0])
     assert len(opened["active_summary"]["recent_events"]) <= 15
     print(f"OK empty arguments and both content formats: open={open_size} bytes, snapshot={snapshot_size} bytes")
 
@@ -235,17 +239,65 @@ def test_resource_override(tmp):
     print("OK resource override: missing, blank, oversized, hot re-read; empty queue")
 
 
-def make_job(root, job_id, repo, status, timestamp):
+def make_job(root, job_id, repo, status, timestamp, **fields):
     job = root / job_id
     job.mkdir(parents=True)
     meta = {"job_id": job_id, "cwd": str(repo), "status": status, "mode": "submit", "sandbox": "workspace-write",
             "created_ts": timestamp, "created_at": f"2026-12-03T00:00:{timestamp:02d}+00:00", "pid": os.getpid()}
+    meta.update(fields)
     (job / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return job
 
 
 def write_events(job, events):
     (job / "events.jsonl").write_text("\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n", encoding="utf-8")
+
+
+def test_monitor_runtime(tmp):
+    jobs = tmp / "runtime-jobs"
+    home = tmp / "runtime-home"
+    home.mkdir()
+    db = sqlite3.connect(home / "state_5.sqlite")
+    try:
+        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, reasoning_effort TEXT)")
+        db.executemany("INSERT INTO threads VALUES (?, ?, ?)", [
+            ("old", "gpt-6.3-astra", "high"), ("target", "gpt-6.3-sol", "medium"),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    explicit = {"model": "gpt-6.3-sol", "reasoning_effort": "xhigh", "task_type": "coding"}
+    make_job(jobs, "new", tmp, "completed", 3, codex_session_id="old", model_source="explicit",
+             reasoning_effort_source="explicit", **explicit)
+    history = make_job(jobs, "history", tmp, "completed", 2, codex_session_id="old", model=None, reasoning_effort="")
+    make_job(jobs, "resume", tmp, "completed", 1, mode="resume", target_session_id="target",
+             model="custom", model_source="explicit", reasoning_effort=None, reasoning_effort_source="session_inherited")
+    original = (history / "meta.json").read_bytes()
+    with client_for(jobs, CODEX_HOME=home) as client:
+        for name, key, budget in (("codex_open_monitor", "active_summary", 80000),
+                                  ("codex_monitor_snapshot", "active_job", 650000)):
+            data, _ = request_tool(client, name, {}, budget)
+            current, old, resume = data["jobs"]
+            for item in (current, data[key]["meta"]):
+                assert explicit.items() <= item.items()
+            assert (old["model"], old["reasoning_effort"]) == ("gpt-6.3-astra", "high")
+            assert "task_type" not in old
+            assert (resume["model"], resume["reasoning_effort"]) == ("custom", "medium")
+
+            # Request each older job outside the one-row page.
+            for job in (old, resume):
+                selected, _ = request_tool(client, name, {"limit": 1, "job_id": job["job_id"]}, budget)
+                row, = selected["jobs"]
+                meta = selected[key]["meta"]
+                for field in ("job_id", "model", "reasoning_effort"):
+                    assert row[field] == meta[field] == job[field]
+                if job["job_id"] == "history":
+                    assert meta["model_source"] == meta["reasoning_effort_source"] == "session_db"
+                else:
+                    assert meta["model_source"] == "explicit" and meta["reasoning_effort_source"] == "session_inherited"
+    assert (history / "meta.json").read_bytes() == original
+    print("OK monitor runtime: explicit fields, historical session DB, resume overrides and off-page selection")
 
 
 def test_limits_and_selection(tmp):
@@ -256,8 +308,7 @@ def test_limits_and_selection(tmp):
     tracked = repo / "tracked.txt"
     tracked.write_text("before\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "tracked.txt"], check=True)
-    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Monitor Test", "-c", "user.email=test@example.invalid",
-                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+    # git diff compares the working file with the staged baseline, even without a commit.
     tracked.write_text("测试变更" * 29000 + "\n", encoding="utf-8")
     huge = '测"\\\t\n' * 50000
     running = make_job(jobs, "running-old", repo, "running", 1)
@@ -292,7 +343,7 @@ def test_limits_and_selection(tmp):
         assert active["prompt"].startswith("\n# 压力样本") and active["prompt_truncated"] and active["prompt_total_chars"] > 120000
         assert active["last_message"].startswith(huge[:8]) and active["last_message_truncated"] and active["last_message_total_chars"] == len(huge)
         assert active["git"]["is_git_repo"] and active["git"]["diff_truncated"] and active["git"]["diff_total_chars"] > 100000
-        assert active["git"]["diff_patch"].startswith("diff --git") and active["git"]["status_short"] == " M tracked.txt"
+        assert active["git"]["diff_patch"].startswith("diff --git") and active["git"]["status_short"] == "AM tracked.txt"
         assert active["stderr_tail"].endswith("last\n") and "old" not in active["stderr_tail"] and len(active["stderr_tail"]) <= 24000
         explicit, _ = request_tool(client, "codex_monitor_snapshot", {"job_id": "completed-2", "status": "completed", "limit": 1, "include_git_diff": False})
         detail = explicit["active_job"]
@@ -307,7 +358,17 @@ def test_limits_and_selection(tmp):
         assert latest["selected_job_id"] == "running-old" and latest["active_job"]["event_count"] == 226
         invalid = client.request("tools/call", {"name": "codex_monitor_snapshot", "arguments": {"job_id": "../escape"}})["result"]
         assert invalid["isError"] is True and "Invalid job_id" in invalid["content"][0]["text"]
+        runtime = {"model": "gpt-6.3-astra", "reasoning_effort": "high", "task_type": "verification"}
+        for path in jobs.glob("*/meta.json"):
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps({**meta, **runtime}), encoding="utf-8")
+        routed, routed_size = request_tool(client, "codex_open_monitor", {"limit": 50}, 80000)
+        full, full_size = request_tool(client, "codex_monitor_snapshot", {"limit": 50, "tail_events": 200}, 650000)
+        for data in (routed, full):
+            assert len(data["jobs"]) == 50 and all(runtime.items() <= job.items() for job in data["jobs"])
+        assert len(routed["active_summary"]["recent_events"]) == 15
     print(f"OK oversized fixtures: 50 jobs, 226 events; open={open_size} bytes, snapshot={snapshot_size} bytes")
+    print(f"OK 50 jobs with runtime fields: open={routed_size} bytes, snapshot={full_size} bytes")
     print("OK latest running, explicit older selection, invalid ID, status filter, zero event tail, Git and message fallback")
 
 
@@ -324,6 +385,7 @@ if __name__ == "__main__":
             test_protocol(client)
             test_history(client)
         test_resource_override(tmp)
+        test_monitor_runtime(tmp)
         test_limits_and_selection(tmp)
     signal.alarm(0)
     print("OK: all MCP App protocol checks passed.")
